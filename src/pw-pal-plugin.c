@@ -66,7 +66,6 @@ PW_LOG_TOPIC_STATIC(log_topic, "log:" LOG_TAG);
 #define FILE_PREFIX "event"
 #define MAX_DEVICES 4
 #define PW_DEFAULT_CAPTURE_QUANTUM_FRAMES 1024
-#define SVA_DEBUG_DUMP_LOCATION "/tmp"
 #define SVA_SOURCE_BUF_SIZE 512
 #define SVA_SOURCE_BUF_COUNT 8
 #define SVA_BIT_WIDTH 16
@@ -78,9 +77,10 @@ PW_LOG_TOPIC_STATIC(log_topic, "log:" LOG_TAG);
 #define SVA_NUM_SOUND_MODELS 3
 #define SVA_PDK_CONFIDENCE_LEVEL 40
 #define SVA_PDK_CONFIDENCE_LEVEL_DEFAULT 60
-#define SVA_HIST_BUFFER_DURATION_MSEC 1750
 #define SVA_PREROLL_DURATION_MSEC 250
+#define SVA_LAB_DRAIN_MARGIN_MS 500
 #define SVA_LAB_DURATION_MAX_MS 30000
+#define SVA_LAB_JOIN_TIMEOUT_MS 100
 #define ST_CONFIG_VERSION_V2 0x2
 #define SVA_MODEL_MAX_SIZE (16u * 1024u * 1024u)
 
@@ -100,21 +100,43 @@ struct sva_config {
     uint32_t lab_duration;      // sva.lab.duration (ms, default 2000)
     bool lab_enabled;           // sva.lab.enabled (default true)
     char mode[8];               // sva.mode ("LPI" / "NLPI")
-    uint32_t sample_rate;       // sva.sample.rate (default 16000)
-    uint32_t channels;          // sva.channels (default 1)
-    uint32_t bit_width;         // sva.bit.width (default 16)
+    uint32_t sample_rate;       // fixed SVA capture sample rate
+    uint32_t channels;          // fixed SVA capture channel count
+    uint32_t bit_width;         // fixed SVA capture bit width
 };
 
 struct sva_runtime {
-      bool detection_pending;         // set by PAL callback
       uint32_t detection_confidence;  // from detection event
-      uint64_t kwd_start_ts;          // keyword start timestamp
-      uint64_t kwd_end_ts;            // keyword end timestamp
+      int32_t capture_delay_ms;       // signed, from pal_st_recognition_event
+      int32_t capture_preamble_ms;
+      bool capture_available;
+      uint64_t kw_start_ms;           // keyword start offset, from ST_PARAM_KEY_KEYWORD_INDICES
+      uint64_t kw_end_ms;             // keyword end offset, from ST_PARAM_KEY_KEYWORD_INDICES
       bool lab_draining;              // true while draining LAB buffer post-detection
       uint32_t lab_bytes_read;        // bytes drained so far
       uint32_t lab_bytes_total;       // target bytes = lab_duration worth of PCM
-      FILE *lab_dump_fp;              // raw PCM dump of LAB drain, for debug/verification
+      char lab_event[16];             // one-shot transient ("complete"/"error"/"busy"),
+                                       // cleared by sva_publish_snapshot_on_loop()
+      uint64_t last_detect_mono_ms;   // CLOCK_MONOTONIC stamp of most recent detection
+      uint64_t last_rearm_mono_ms;    // CLOCK_MONOTONIC stamp PAL's history buffer was
+                                      // last reset empty (start/restart/reload)
+
+      /* Single-slot LAB cache, overwritten by each new completed detection. */
+      uint8_t *lab_cache_data;        // malloc'd, sized to lab_bytes_total
+      uint32_t lab_cache_capacity;    // current allocation size
+      uint32_t lab_cache_size;        // valid bytes for the latest cached LAB
+      uint32_t lab_cache_generation;  // incremented each time a new LAB finishes caching
+      bool lab_cache_valid;           // true once a complete LAB has been cached
+      bool lab_delivery_active;       // true while feeding a client from the cache
+      uint32_t lab_delivery_offset;   // bytes of the cache already delivered
 };
+
+static uint64_t sva_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
 
 
 struct pw_userdata {
@@ -133,6 +155,8 @@ struct pw_userdata {
     struct pw_properties *stream_props;
     struct pw_stream *stream;
     struct spa_hook stream_listener;
+    struct spa_hook sva_node_listener;
+    bool sva_node_listener_added;
     struct spa_audio_info_raw info;
     uint32_t frame_size;
     struct spa_audio_info format;
@@ -181,27 +205,47 @@ struct pw_userdata {
     pthread_mutex_t ring_mutex;
     pthread_cond_t  ring_cond;
 
-    bool is_sva;                        
-    enum sva_state sva_state;           
+    bool is_sva;
+    enum sva_state sva_state;
     pal_stream_handle_t *sva_pal_handle;
+    bool sva_pal_stopped;
     struct sva_config sva_cfg;
-    struct sva_runtime sva_rt;    
-    
+    struct sva_runtime sva_rt;
+
     struct pw_impl_node *impl_node;
     struct spa_hook_list hooks;
     struct spa_interface node_iface;
     uint32_t props_serial;
-    struct pw_impl_metadata *sva_metadata;   
-    uint32_t sva_node_id;                    
+    struct pw_impl_metadata *sva_metadata;
+    uint32_t sva_node_id;
 
     /* FNN+ DOA polling via metadata */
     struct pw_impl_metadata *doa_metadata;
     struct spa_hook          doa_ctrl_listener;
     struct spa_source       *doa_timer;
     uint32_t                 doa_poll_interval_ms;
-    bool destroying;
-    uint32_t udata_refcount;
+
+    /* LAB drain thread: one spawned per detection cycle, owns the blocking
+     * pal_stream_read() loop so it never runs on the main/process loop. */
+    pthread_t       lab_thread;
+    bool            lab_thread_valid;
+    pthread_mutex_t lab_mutex;   /* guards sva_rt.lab_* fields shared with it */
+    bool            lab_mutex_inited;
+    pthread_cond_t  lab_done_cond;
+    uint32_t        lab_thread_generation;
+    uint32_t        lab_done_generation;
+    volatile bool   lab_cancel;
+    uint32_t        lab_drain_epoch;
+    volatile bool   destroying;
+    int             udata_refcount;
 };
+
+
+static void sva_set_state(struct pw_userdata *udata, enum sva_state next_state);
+static void sva_emit_props_changed(struct pw_userdata *udata);
+static void sva_udata_ref(struct pw_userdata *udata);
+static void sva_udata_unref(struct pw_userdata *udata);
+static bool sva_is_lab_cancelled(struct pw_userdata *udata);
 
 static void pw_pal_normalize_aac_config(struct pw_userdata *udata)
 {
@@ -383,7 +427,7 @@ static void *pw_pal_reader_thread(void *arg)
 
         uint32_t got = (pal_buf.size > 0) ? pal_buf.size : buf_size;
         if (pal_buf.size == 0)
-            memset(tmp, 0, got); /* fill silence if PAL returned nothing */
+            memset(tmp, 0, got); /* fill silence if PAL returned nothing */ 
 
         pthread_mutex_lock(&udata->ring_mutex);
         /* write into ring buffer; drop oldest data if full */
@@ -441,6 +485,8 @@ static void *pw_pal_starter_thread(void *arg)
     return NULL;
 }
 
+static void sva_schedule_snapshot(struct pw_userdata *udata);
+
 static void pw_pal_destroy_stream(void *d)
 {
     struct pw_userdata *udata = d;
@@ -483,15 +529,328 @@ static void pw_pal_set_volume (struct pw_userdata *udata, float gain)
     }
 }
 
+static const char *sva_lab_status_name(struct pw_userdata *udata)
+{
+    if (udata->sva_rt.lab_draining)        return "draining";
+    if (udata->sva_rt.lab_delivery_active) return "delivering";
+    if (udata->sva_rt.lab_cache_valid)     return "buffered";
+    return "idle";
+}
 
-/* ═══════════════════════════════════════════════════════════════
- * SVA PAL stream callback — receives detection events from DSP
- * ═══════════════════════════════════════════════════════════════ */
-/* Reference-counted udata lifetime: the main loop may still be executing a
- * queued pw_loop_invoke() callback referencing udata after the stream/module
- * has started teardown, so free() is deferred until the last ref drops. */
+static bool sva_lab_try_auto_start(struct pw_userdata *udata)
+{
+    bool started = false;
+
+    pthread_mutex_lock(&udata->lab_mutex);
+    if (!udata->sva_rt.lab_draining && !udata->sva_rt.lab_delivery_active &&
+        udata->sva_rt.lab_cache_valid) {
+        udata->sva_rt.lab_delivery_active = true;
+        udata->sva_rt.lab_delivery_offset = 0;
+        started = true;
+    }
+    pthread_mutex_unlock(&udata->lab_mutex);
+    return started;
+}
+
+struct sva_consumer_scan {
+    struct pw_impl_node *own_node;
+    bool has_active_recorder;
+};
+
+static int sva_scan_consumers_cb(void *data, struct pw_global *global)
+{
+    struct sva_consumer_scan *scan = data;
+    struct pw_impl_link *link;
+    struct pw_impl_port *out, *in;
+    struct pw_impl_node *peer_node;
+    const struct pw_properties *props;
+    const char *role;
+
+    if (!pw_global_is_type(global, PW_TYPE_INTERFACE_Link))
+        return 0;
+    link = pw_global_get_object(global);
+    if (!link)
+        return 0;
+    out = pw_impl_link_get_output(link);
+    if (!out || pw_impl_port_get_node(out) != scan->own_node)
+        return 0; 
+    in = pw_impl_link_get_input(link);
+    peer_node = in ? pw_impl_port_get_node(in) : NULL;
+    props = peer_node ? pw_impl_node_get_properties(peer_node) : NULL;
+    role = props ? pw_properties_get(props, PW_KEY_MEDIA_ROLE) : NULL;
+    pw_log_debug("[SVA] peer scan: node.name=%s media.role=%s -> %s",
+                props ? pw_properties_get(props, PW_KEY_NODE_NAME) : "(null)",
+                role ? role : "(null)",
+                (role && spa_streq(role, "VoiceUI")) ? "listener" : "recorder");
+    if (!(role && spa_streq(role, "VoiceUI")))
+        scan->has_active_recorder = true;
+    return 0;
+}
+
+static struct pw_impl_node *sva_resolve_node(struct pw_userdata *udata)
+{
+    uint32_t node_id;
+    struct pw_global *global;
+
+    if (!udata->stream)
+        return NULL;
+    node_id = pw_stream_get_node_id(udata->stream);
+    if (node_id == SPA_ID_INVALID)
+        return NULL;
+    global = pw_context_find_global(udata->context, node_id);
+    return global ? pw_global_get_object(global) : NULL;
+}
+
+static bool sva_has_active_recorder(struct pw_userdata *udata)
+{
+    struct pw_impl_node *own_node = sva_resolve_node(udata);
+    struct sva_consumer_scan scan;
+
+    if (!own_node) {
+        pw_log_warn("[SVA] peer scan: node not resolved\n");
+        return false;
+    }
+
+    scan.own_node = own_node;
+    scan.has_active_recorder = false;
+    pw_context_for_each_global(udata->context, sva_scan_consumers_cb, &scan);
+    pw_log_debug("[SVA] peer scan: node=%p -> has_active_recorder=%s",
+                own_node, scan.has_active_recorder ? "true" : "false");
+    return scan.has_active_recorder;
+}
+
+
+static void sva_node_consumer_linked(void *data, struct pw_impl_node *peer)
+{
+    struct pw_userdata *udata = data;
+    const struct pw_properties *props = pw_impl_node_get_properties(peer);
+    const char *role = props ? pw_properties_get(props, PW_KEY_MEDIA_ROLE) : NULL;
+
+    pw_log_debug("[SVA] peer added: node.name=%s media.role=%s -> %s",
+                props ? pw_properties_get(props, PW_KEY_NODE_NAME) : "(null)",
+                role ? role : "(null)",
+                (role && spa_streq(role, "VoiceUI")) ? "listener" : "recorder");
+
+    if (role && spa_streq(role, "VoiceUI"))
+        return; /* a VoiceUI listener attaching is not an implicit LAB request */
+
+    if (sva_lab_try_auto_start(udata))
+        sva_schedule_snapshot(udata);
+}
+
+static void sva_node_destroy(void *data)
+{
+    struct pw_userdata *udata = data;
+
+    if (udata->sva_node_listener_added) {
+        spa_hook_remove(&udata->sva_node_listener);
+        udata->sva_node_listener_added = false;
+    }
+}
+
+static const struct pw_impl_node_events sva_node_events = {
+    PW_VERSION_IMPL_NODE_EVENTS,
+    .destroy = sva_node_destroy,
+    .peer_added = sva_node_consumer_linked,
+};
+
+static void sva_ensure_peer_listener(struct pw_userdata *udata)
+{
+    struct pw_impl_node *own_node;
+
+    if (udata->sva_node_listener_added)
+        return;
+    own_node = sva_resolve_node(udata);
+    if (!own_node)
+        return;
+    pw_impl_node_add_listener(own_node, &udata->sva_node_listener,
+                              &sva_node_events, udata);
+    udata->sva_node_listener_added = true;
+}
+
+static int sva_publish_snapshot_on_loop(struct spa_loop *loop, bool async,
+                                        uint32_t seq, const void *data,
+                                        size_t size, void *user_data)
+{
+    struct pw_userdata *udata = user_data;
+    static const char *state_names[] = { "idle", "loaded", "active", "detected" };
+    uint8_t pod_buf[2048];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(pod_buf, sizeof(pod_buf));
+    struct spa_pod_frame f[2];
+    const struct spa_pod *pod;
+    int rc;
+
+    (void)loop; (void)async; (void)seq; (void)data; (void)size;
+    if (!udata)
+        return 0;
+    if (!udata->stream || udata->destroying) {
+        sva_udata_unref(udata);
+        return 0;
+    }
+
+    /* Local snapshot copies of all fields guarded by lab_mutex */
+    char lab_event_copy[sizeof(udata->sva_rt.lab_event)];
+    uint32_t lab_bytes_read, lab_bytes_total, lab_cached_bytes;
+    uint32_t lab_delivery_offset, lab_cache_generation;
+    uint32_t det_conf;
+    int32_t cap_delay, cap_preamble;
+    uint64_t kw_start, kw_end;
+    bool cap_avail;
+
+    pthread_mutex_lock(&udata->lab_mutex);
+    det_conf             = udata->sva_rt.detection_confidence;
+    cap_delay            = udata->sva_rt.capture_delay_ms;
+    cap_preamble         = udata->sva_rt.capture_preamble_ms;
+    cap_avail            = udata->sva_rt.capture_available;
+    kw_start             = udata->sva_rt.kw_start_ms;
+    kw_end               = udata->sva_rt.kw_end_ms;
+    lab_bytes_read       = udata->sva_rt.lab_bytes_read;
+    lab_bytes_total      = udata->sva_rt.lab_bytes_total;
+    lab_cached_bytes     = udata->sva_rt.lab_cache_valid ? udata->sva_rt.lab_cache_size : 0;
+    lab_delivery_offset  = udata->sva_rt.lab_delivery_offset;
+    lab_cache_generation = udata->sva_rt.lab_cache_generation;
+    snprintf(lab_event_copy, sizeof(lab_event_copy), "%s",
+             udata->sva_rt.lab_event[0] ? udata->sva_rt.lab_event : sva_lab_status_name(udata));
+    udata->sva_rt.lab_event[0] = '\0';
+    pthread_mutex_unlock(&udata->lab_mutex);
+
+    spa_pod_builder_push_object(&b, &f[0], SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
+    spa_pod_builder_prop(&b, SPA_PROP_params, 0);
+    spa_pod_builder_push_struct(&b, &f[1]);
+
+    spa_pod_builder_string(&b, "sva.state");
+    spa_pod_builder_string(&b, state_names[udata->sva_state]);
+
+    spa_pod_builder_string(&b, "sva.detection.confidence");
+    spa_pod_builder_int(&b, (int32_t)det_conf);
+    spa_pod_builder_string(&b, "sva.detection.capture_delay_ms");
+    spa_pod_builder_int(&b, cap_delay);
+    spa_pod_builder_string(&b, "sva.detection.capture_preamble_ms");
+    spa_pod_builder_int(&b, cap_preamble);
+    spa_pod_builder_string(&b, "sva.detection.kw_start_ms");
+    spa_pod_builder_long(&b, (int64_t)kw_start);
+    spa_pod_builder_string(&b, "sva.detection.kw_end_ms");
+    spa_pod_builder_long(&b, (int64_t)kw_end);
+    spa_pod_builder_string(&b, "sva.lab.duration");
+    spa_pod_builder_int(&b, (int32_t)udata->sva_cfg.lab_duration);
+    spa_pod_builder_string(&b, "sva.detection.capture_available");
+    spa_pod_builder_bool(&b, cap_avail);
+    spa_pod_builder_string(&b, "sva.detection.status");
+    spa_pod_builder_string(&b, udata->sva_state == SVA_STATE_DETECTED ? "detected" : "idle");
+
+    spa_pod_builder_string(&b, "sva.lab.bytes");
+    spa_pod_builder_long(&b, (int64_t)lab_bytes_read);
+    spa_pod_builder_string(&b, "sva.lab.requested_bytes");
+    spa_pod_builder_long(&b, (int64_t)lab_bytes_total);
+    spa_pod_builder_string(&b, "sva.lab.cached_bytes");
+    spa_pod_builder_long(&b, (int64_t)lab_cached_bytes);
+    spa_pod_builder_string(&b, "sva.lab.delivered_bytes");
+    spa_pod_builder_long(&b, (int64_t)lab_delivery_offset);
+    spa_pod_builder_string(&b, "sva.lab.cache_generation");
+    spa_pod_builder_long(&b, (int64_t)lab_cache_generation);
+    spa_pod_builder_string(&b, "sva.lab.status");
+    spa_pod_builder_string(&b, lab_event_copy);
+
+    spa_pod_builder_pop(&b, &f[1]);
+    pod = spa_pod_builder_pop(&b, &f[0]);
+    if (!pod) {
+        pw_log_error("[SVA] snapshot POD build failed (buffer overflow, size=%zu)", sizeof(pod_buf));
+        sva_udata_unref(udata);
+        return -EINVAL;
+    }
+    rc = pw_stream_update_params(udata->stream, &pod, 1);
+    if (rc < 0)
+        pw_log_error("[SVA] snapshot publication failed: %s", spa_strerror(rc));
+
+    sva_udata_unref(udata);
+    return rc;
+}
+
+static void sva_schedule_snapshot(struct pw_userdata *udata)
+{
+    int rc;
+    if (!udata || !udata->context || udata->destroying)
+        return;
+    sva_udata_ref(udata);
+    rc = pw_loop_invoke(pw_context_get_main_loop(udata->context), sva_publish_snapshot_on_loop,
+                        0, NULL, 0, false, udata);
+    if (rc < 0) {
+        pw_log_error("[SVA] failed to schedule snapshot publication: %s", spa_strerror(rc));
+        sva_udata_unref(udata);
+    }
+}
+
+
+struct sva_detection_payload {
+    pal_stream_handle_t *stream_handle;
+    uint32_t             confidence;
+    int32_t              capture_delay_ms;
+    int32_t              capture_preamble_ms;
+    bool                 capture_available;
+    uint64_t             kw_start_ms;
+    uint64_t             kw_end_ms;
+};
+
+struct sva_lab_drain_result {
+    uint32_t bytes_read;
+    bool     ok;     
+    uint32_t epoch;  
+};
+
+
+static bool sva_join_lab_thread(struct pw_userdata *udata, bool isolate_pal_handle)
+{
+    struct timespec deadline;
+    uint32_t want_gen;
+    bool done;
+    int rc = 0;
+
+    pthread_mutex_lock(&udata->lab_mutex);
+    want_gen = udata->lab_thread_generation;
+    done = (udata->lab_done_generation == want_gen);
+    if (!done) {
+        clock_gettime(CLOCK_MONOTONIC, &deadline);
+        deadline.tv_nsec += SVA_LAB_JOIN_TIMEOUT_MS * 1000000L;
+        if (deadline.tv_nsec >= 1000000000L) {
+            deadline.tv_sec += deadline.tv_nsec / 1000000000L;
+            deadline.tv_nsec %= 1000000000L;
+        }
+        while (udata->lab_done_generation != want_gen && rc == 0)
+            rc = pthread_cond_timedwait(&udata->lab_done_cond, &udata->lab_mutex, &deadline);
+        done = (udata->lab_done_generation == want_gen);
+    }
+    if (!done) {
+        udata->lab_drain_epoch++;
+        udata->sva_rt.lab_cache_data     = NULL;
+        udata->sva_rt.lab_cache_capacity = 0;
+        udata->sva_rt.lab_cache_valid    = false;
+        if (isolate_pal_handle && udata->sva_pal_handle) {
+            pw_log_error("[SVA] LAB drain thread join timed out; leaking PAL stream handle %p",
+                         (void *)udata->sva_pal_handle);
+            udata->sva_pal_handle = NULL;
+        }
+    }
+    pthread_mutex_unlock(&udata->lab_mutex);
+
+    if (done) {
+        pthread_join(udata->lab_thread, NULL);
+    } else {
+        pw_log_error("[SVA] LAB drain thread join timed out after %u ms -- detaching and "
+                 "abandoning its LAB buffer, pal_stream_read() may be stuck",
+                 SVA_LAB_JOIN_TIMEOUT_MS);
+        pthread_detach(udata->lab_thread);
+    }
+    udata->lab_thread_valid = false;
+    return done;
+}
+
 static void sva_udata_teardown_and_free(struct pw_userdata *udata)
 {
+    if (udata->lab_mutex_inited) {
+        pthread_mutex_destroy(&udata->lab_mutex);
+        pthread_cond_destroy(&udata->lab_done_cond);
+        udata->lab_mutex_inited = false;
+    }
     free(udata);
 }
 
@@ -506,128 +865,406 @@ static void sva_udata_unref(struct pw_userdata *udata)
         sva_udata_teardown_and_free(udata);
 }
 
-/* Runs on the pw_stream's own loop thread (via pw_loop_invoke below) —
- * pal_stream_callback fires on PAL/GSL's callback thread, and pw_stream
- * param updates are not safe to call from any other thread. */
-static int sva_publish_snapshot_on_loop(struct spa_loop *loop, bool async,
-                                         uint32_t seq, const void *data,
-                                         size_t size, void *user_data)
+static inline bool sva_is_lab_cancelled(struct pw_userdata *udata)
+{
+    bool cancelled;
+    pthread_mutex_lock(&udata->lab_mutex);
+    cancelled = udata->lab_cancel;
+    pthread_mutex_unlock(&udata->lab_mutex);
+    return cancelled;
+}
+
+static int sva_lab_drain_done_on_loop(struct spa_loop *loop, bool async, uint32_t seq,
+                                       const void *data, size_t size, void *user_data)
 {
     struct pw_userdata *udata = user_data;
+    const struct sva_lab_drain_result *res = data;
 
-    (void)loop; (void)async; (void)seq; (void)data; (void)size;
+    (void)loop; (void)async; (void)seq; (void)size;
 
-    if (udata->destroying)
-        goto out;
+    if (udata->destroying) {
+        sva_udata_unref(udata);
+        return 0;
+    }
 
-    char conf_str[16], kws_str[24], kwe_str[24], lab_dur_str[16];
-    snprintf(conf_str, sizeof(conf_str), "%u", udata->sva_rt.detection_confidence);
-    snprintf(kws_str, sizeof(kws_str), "%llu",
-             (unsigned long long)udata->sva_rt.kwd_start_ts);
-    snprintf(kwe_str, sizeof(kwe_str), "%llu",
-             (unsigned long long)udata->sva_rt.kwd_end_ts);
-    snprintf(lab_dur_str, sizeof(lab_dur_str), "%u", udata->sva_cfg.lab_duration);
 
-    uint8_t buf[512];
-    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
-    struct spa_pod_frame f[2];
+    if (res->epoch != udata->lab_drain_epoch) {
+        pw_log_info("[SVA] dropping stale LAB drain result (epoch %u != current %u)",
+                    res->epoch, udata->lab_drain_epoch);
+        sva_udata_unref(udata);
+        return 0;
+    }
 
-    spa_pod_builder_push_object(&b, &f[0], SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
-    spa_pod_builder_prop(&b, SPA_PROP_params, 0);
-    spa_pod_builder_push_struct(&b, &f[1]);
-    spa_pod_builder_string(&b, "sva.status");
-    spa_pod_builder_string(&b, udata->sva_rt.detection_pending ? "detected" : "idle");
-    spa_pod_builder_string(&b, "sva.detect.conf");     spa_pod_builder_string(&b, conf_str);
-    spa_pod_builder_string(&b, "sva.detect.kw_start"); spa_pod_builder_string(&b, kws_str);
-    spa_pod_builder_string(&b, "sva.detect.kw_end");   spa_pod_builder_string(&b, kwe_str);
-    spa_pod_builder_string(&b, "sva.lab.duration");    spa_pod_builder_string(&b, lab_dur_str);
-    spa_pod_builder_pop(&b, &f[1]);
-    const struct spa_pod *pod = spa_pod_builder_pop(&b, &f[0]);
+    bool joined = true;
+    if (udata->lab_thread_valid)
+        joined = sva_join_lab_thread(udata, false);
 
-    pw_stream_update_params(udata->stream, &pod, 1);
-    pw_log_warn("[SVA] Detection snapshot pushed to client via pw_stream_update_params");
+    pthread_mutex_lock(&udata->lab_mutex);
+    udata->sva_rt.lab_draining   = false;
+    udata->sva_rt.lab_bytes_read = res->bytes_read;
 
-out:
+    if (!joined) {
+        pw_log_error("[SVA] LAB drain thread orphaned; discarding this cycle's result");
+        snprintf(udata->sva_rt.lab_event, sizeof(udata->sva_rt.lab_event), "error");
+    } else if (!res->ok) {
+        pw_log_error("[SVA] LAB drain thread hit a read error");
+        snprintf(udata->sva_rt.lab_event, sizeof(udata->sva_rt.lab_event), "error");
+    } else if (res->bytes_read == 0) {
+        pw_log_warn("[SVA] LAB read returned zero bytes; stopping drain");
+        snprintf(udata->sva_rt.lab_event, sizeof(udata->sva_rt.lab_event), "error");
+    } else {
+        if (res->bytes_read < udata->sva_rt.lab_bytes_total) {
+            uint64_t elapsed = sva_now_ms() - udata->sva_rt.last_detect_mono_ms;
+            uint32_t got_ms = udata->sva_cfg.sample_rate && udata->sva_cfg.channels && udata->sva_cfg.bit_width ?
+                (res->bytes_read * 1000u) /
+                (udata->sva_cfg.sample_rate * udata->sva_cfg.channels * (udata->sva_cfg.bit_width / 8)) : 0;
+            pw_log_warn("[SVA] LAB SHORTFALL: requested %u ms but PAL only delivered "
+                        "%u/%u bytes (~%u ms) before running dry (%llu ms elapsed "
+                        "since detection)  caching the short capture",
+                        udata->sva_cfg.lab_duration, res->bytes_read,
+                        udata->sva_rt.lab_bytes_total, got_ms,
+                        (unsigned long long)elapsed);
+            snprintf(udata->sva_rt.lab_event, sizeof(udata->sva_rt.lab_event), "short");
+        } else {
+            pw_log_info("[SVA] LAB complete=%u", res->bytes_read);
+        }
+        udata->sva_rt.lab_cache_size = res->bytes_read;
+        udata->sva_rt.lab_cache_valid = true;
+        udata->sva_rt.lab_cache_generation++;
+        pw_log_info("[SVA] LAB cache populated: %u bytes (generation=%u)",
+                    udata->sva_rt.lab_cache_size, udata->sva_rt.lab_cache_generation);
+    }
+    pthread_mutex_unlock(&udata->lab_mutex);
+
+    if (udata->sva_pal_handle) {
+        udata->sva_pal_stopped = true;
+    }
+    if (sva_has_active_recorder(udata))
+        sva_lab_try_auto_start(udata);
+    sva_schedule_snapshot(udata);
+
     sva_udata_unref(udata);
     return 0;
 }
 
-/* Marshals a detection/state snapshot onto the main loop. Takes a ref so
- * udata stays valid even if teardown races ahead of the queued callback. */
-static void sva_schedule_snapshot(struct pw_userdata *udata)
+static void *sva_lab_drain_thread(void *arg)
 {
-    if (!udata || !udata->context || udata->destroying)
-        return;
+    struct pw_userdata *udata = arg;
+    uint32_t bytes_read = 0;
+    uint32_t bytes_total = 0;
+    uint32_t epoch = 0;
+    uint32_t lab_gen = 0;
+    uint64_t detect_mono_ms = 0;
+    uint32_t lab_duration_ms = 0;
+    bool ok = true;
+    uint8_t *cache;
+    uint32_t cache_capacity;
+    pal_stream_handle_t *pal_handle;
 
+    pthread_mutex_lock(&udata->lab_mutex);
+    cache           = udata->sva_rt.lab_cache_data;
+    cache_capacity  = udata->sva_rt.lab_cache_capacity;
+    pal_handle      = udata->sva_pal_handle;
+    bytes_total     = udata->sva_rt.lab_bytes_total;
+    epoch           = udata->lab_drain_epoch;
+    lab_gen         = udata->lab_thread_generation;
+    detect_mono_ms  = udata->sva_rt.last_detect_mono_ms;
+    lab_duration_ms = udata->sva_cfg.lab_duration;
+    pthread_mutex_unlock(&udata->lab_mutex);
+
+    while (bytes_read < bytes_total && !sva_is_lab_cancelled(udata)) {
+        uint32_t remaining = bytes_total - bytes_read;
+        struct pal_buffer pal_buf = { 0 };
+
+        if (!cache || !pal_handle || bytes_read + remaining > cache_capacity)
+            break;
+
+        pal_buf.buffer = cache + bytes_read;
+        pal_buf.size   = remaining;
+
+        int rc = pal_stream_read(pal_handle, &pal_buf);
+        if (rc < 0) {
+            pw_log_error("[SVA] LAB read failed: %d", rc);
+            ok = false;
+            break;
+        } else if (rc == 0) {
+            uint64_t now = sva_now_ms();
+            uint64_t deadline = detect_mono_ms +
+                        lab_duration_ms + SVA_LAB_DRAIN_MARGIN_MS;
+            if (now < deadline && !sva_is_lab_cancelled(udata)) {
+                pw_log_trace("[SVA] LAB ring empty for now, %llu ms left before deadline retrying",
+                             (unsigned long long)(deadline - now));
+                usleep(5000);
+                continue;
+            }
+            break;
+        } else {
+            bytes_read += (uint32_t)rc;
+            pw_log_trace("[SVA] LAB progress=%u/%u", bytes_read, bytes_total);
+        }
+    }
+
+    if (sva_is_lab_cancelled(udata))
+        pw_log_warn("[SVA] LAB drain cancelled (%u/%u bytes captured)", bytes_read, bytes_total);
+
+    if (pal_handle) {
+        pal_stream_stop(pal_handle);
+        pal_stream_set_param(pal_handle, PAL_PARAM_ID_STOP_BUFFERING, NULL);
+    }
+    pthread_mutex_lock(&udata->lab_mutex);
+    bool cache_abandoned = (epoch != udata->lab_drain_epoch) &&
+                           (udata->sva_rt.lab_cache_data != cache);
+    if ((int32_t)(lab_gen - udata->lab_done_generation) > 0)
+        udata->lab_done_generation = lab_gen;
+    pthread_cond_broadcast(&udata->lab_done_cond);
+    pthread_mutex_unlock(&udata->lab_mutex);
+
+    if (cache_abandoned && cache) {
+        pw_log_info("[SVA] freeing abandoned LAB cache buffer (%p)", (void *)cache);
+        free(cache);
+    }
+
+    struct sva_lab_drain_result result = { .bytes_read = bytes_read, .ok = ok, .epoch = epoch };
     sva_udata_ref(udata);
-    if (pw_loop_invoke(pw_context_get_main_loop(udata->context),
-                        sva_publish_snapshot_on_loop, 0, NULL, 0,
-                        false, udata) < 0)
+    int rc = pw_loop_invoke(pw_context_get_main_loop(udata->context),
+                            sva_lab_drain_done_on_loop, 0,
+                            &result, sizeof(result), false, udata);
+    if (rc < 0) {
+        pw_log_error("[SVA] failed to schedule LAB drain completion: %s", spa_strerror(rc));
+        pthread_mutex_lock(&udata->lab_mutex);
+        udata->sva_rt.lab_draining = false;
+        snprintf(udata->sva_rt.lab_event, sizeof(udata->sva_rt.lab_event), "error");
+        pthread_mutex_unlock(&udata->lab_mutex);
         sva_udata_unref(udata);
+    }
+
+    sva_udata_unref(udata);
+    return NULL;
 }
 
-#define SVA_LAB_READ_CHUNK 4096
 
-/* Actively pull the LAB buffer from PAL, mirroring pal_input_device.cpp's
- * PALInputDevice::Read(): pal_stream_read() is a synchronous, caller-driven
- * pull with no dependency on a connected pw_stream client, so we don't wait
- * for pw_pal_process_stream() to be scheduled by the graph. Called directly
- * on PAL's callback thread right after lab_draining is armed. */
-static void sva_lab_drain_now(struct pw_userdata *udata)
+static int sva_handle_detection_on_loop(struct spa_loop *loop, bool async, uint32_t seq,
+                                         const void *data, size_t size, void *user_data)
 {
-    uint8_t chunk[SVA_LAB_READ_CHUNK];
-    struct pal_buffer pal_buf;
-    ssize_t rc;
+    struct pw_userdata *udata = user_data;
+    const struct sva_detection_payload *ev = data;
 
-    while (udata->sva_rt.lab_draining &&
-           udata->sva_rt.lab_bytes_read < udata->sva_rt.lab_bytes_total) {
-        uint32_t remaining = udata->sva_rt.lab_bytes_total - udata->sva_rt.lab_bytes_read;
-        uint32_t want = SPA_MIN((uint32_t)sizeof(chunk), remaining);
+    (void)loop; (void)async; (void)seq; (void)size;
 
-        memset(&pal_buf, 0, sizeof(pal_buf));
-        pal_buf.buffer = chunk;
-        pal_buf.size = want;
+    if (udata->destroying) {
+        sva_udata_unref(udata);
+        return 0;
+    }
 
-        rc = pal_stream_read(udata->sva_pal_handle, &pal_buf);
-        if (rc < 0) {
-            pw_log_error("[SVA] LAB active pal_stream_read failed: %zd", rc);
+    /* Drop callbacks for a PAL stream already reset/closed by close_pal_stream(). */
+    if (!udata->sva_pal_handle || ev->stream_handle != udata->sva_pal_handle) {
+        pw_log_warn("[SVA] pal_stream_callback: stale callback for handle %p "
+                    "(current=%p) dropping, stream was reset/closed",
+                    (void *)ev->stream_handle, (void *)udata->sva_pal_handle);
+        sva_udata_unref(udata);
+        return 0;
+    }
+
+    /* Store in runtime state */
+    pthread_mutex_lock(&udata->lab_mutex);
+    udata->sva_rt.detection_confidence  = ev->confidence;
+    udata->sva_rt.capture_delay_ms      = ev->capture_delay_ms;
+    udata->sva_rt.capture_preamble_ms   = ev->capture_preamble_ms;
+    udata->sva_rt.capture_available     = ev->capture_available;
+    udata->sva_rt.kw_start_ms           = ev->kw_start_ms;
+    udata->sva_rt.kw_end_ms             = ev->kw_end_ms;
+    udata->sva_rt.last_detect_mono_ms = sva_now_ms();
+    pw_log_debug("[SVA] detection callback entry: mono_ts=%llu ms",
+    (unsigned long long)udata->sva_rt.last_detect_mono_ms);
+
+    bool lab_busy = udata->sva_rt.lab_delivery_active || udata->sva_rt.lab_draining;
+    bool lab_was_draining = udata->sva_rt.lab_draining;
+    pthread_mutex_unlock(&udata->lab_mutex);
+
+    if (lab_busy) {
+        pw_log_warn("[SVA] detection fired while a previous LAB cycle (%s) is still "
+                    "in progress  skipping capture for this cycle",
+                    lab_was_draining ? "draining" : "delivering");
+    } else if (udata->sva_cfg.lab_enabled && ev->capture_available) {
+          if (udata->lab_thread_valid)
+              sva_join_lab_thread(udata, false);
+
+          uint32_t bytes_per_ms = (udata->sva_cfg.sample_rate * udata->sva_cfg.channels *
+                                    (udata->sva_cfg.bit_width / 8)) / 1000;
+          uint64_t new_bytes_total_64 = (uint64_t)bytes_per_ms * udata->sva_cfg.lab_duration;
+          bool have_capacity;
+          uint32_t new_bytes_total = 0;
+          if (new_bytes_total_64 > UINT32_MAX) {
+              pw_log_error("[SVA] LAB duration %u ms would need %llu bytes  "
+                           "overflows uint32_t, dropping this capture's cache",
+                           udata->sva_cfg.lab_duration, (unsigned long long)new_bytes_total_64);
+              have_capacity = false;
+          } else {
+                new_bytes_total = (uint32_t)new_bytes_total_64;
+
+                have_capacity = udata->sva_rt.lab_cache_capacity >= new_bytes_total;
+                if (!have_capacity) {
+                    uint8_t *grown = realloc(udata->sva_rt.lab_cache_data, new_bytes_total);
+                    if (grown) {
+                        pthread_mutex_lock(&udata->lab_mutex);
+                        udata->sva_rt.lab_cache_data     = grown;
+                        udata->sva_rt.lab_cache_capacity = new_bytes_total;
+                        pthread_mutex_unlock(&udata->lab_mutex);
+                        have_capacity = true;
+                    } else {
+                        pw_log_error("[SVA] LAB cache realloc failed (%u bytes) "
+                                    "keeping previous cache (valid=%s), this "
+                                    "detection's LAB will not be captured",
+                                    new_bytes_total,
+                                    udata->sva_rt.lab_cache_valid ? "true" : "false");
+                    }
+                }
+          }
+
+          if (have_capacity) {
+              pthread_mutex_lock(&udata->lab_mutex);
+              udata->sva_rt.lab_bytes_total = new_bytes_total;
+              udata->sva_rt.lab_bytes_read  = 0;
+              udata->sva_rt.lab_draining    = true;
+              udata->sva_rt.lab_cache_valid = false;
+              udata->sva_rt.lab_cache_size  = 0;
+              udata->lab_thread_generation++;
+              pthread_mutex_unlock(&udata->lab_mutex);
+              sva_udata_ref(udata); /* OS-lifetime ref for the thread about to be spawned */
+              if (pthread_create(&udata->lab_thread, NULL, sva_lab_drain_thread, udata) == 0) {
+                  udata->lab_thread_valid = true;
+                  pw_log_info("[SVA] LAB drain armed: target=%u bytes (%u ms)",
+                              new_bytes_total, udata->sva_cfg.lab_duration);
+              } else {
+                  pw_log_error("[SVA] failed to spawn LAB drain thread");
+                  sva_udata_unref(udata); /* thread never started, release the ref taken for it */
+                  pthread_mutex_lock(&udata->lab_mutex);
+                  udata->sva_rt.lab_draining = false;
+                  snprintf(udata->sva_rt.lab_event, sizeof(udata->sva_rt.lab_event), "error");
+                  pthread_mutex_unlock(&udata->lab_mutex);
+              }
+          } else {
+              pthread_mutex_lock(&udata->lab_mutex);
+              udata->sva_rt.lab_draining = false;
+              if (!udata->sva_rt.lab_cache_valid)
+                  snprintf(udata->sva_rt.lab_event, sizeof(udata->sva_rt.lab_event), "error");
+              pthread_mutex_unlock(&udata->lab_mutex);
+          }
+
+    } else {
+          pthread_mutex_lock(&udata->lab_mutex);
+          udata->sva_rt.lab_draining = false;
+          pthread_mutex_unlock(&udata->lab_mutex);
+    }
+
+    sva_set_state(udata, SVA_STATE_DETECTED);
+
+    sva_udata_unref(udata);
+    return 0;
+}
+
+static void sva_parse_detection_timing(struct pal_st_recognition_event *event,
+                                        uint32_t event_data_size,
+                                        uint64_t *kw_start_ms, uint64_t *kw_end_ms)
+{
+    uint8_t *opaque = NULL;
+    uint32_t remaining = 0;
+    uint32_t channels = event->media_config.ch_info.channels ? event->media_config.ch_info.channels : 1;
+
+    /* Validate data_offset and data_size BEFORE calculating opaque */
+    if (event->data_offset > event_data_size ||
+        event->data_size > event_data_size - event->data_offset) {
+        pw_log_warn("[SVA] kw_timing: data_offset=%u data_size=%u exceed event_data_size=%u, "
+                    "falling back to heuristic",
+                    event->data_offset, event->data_size, event_data_size);
+    } else {
+        opaque = (uint8_t *)event + event->data_offset;
+        remaining = event->data_size;
+    }
+
+    uint32_t bytes_per_frame = (event->media_config.bit_width / 8) * channels;
+    uint32_t sample_rate = event->media_config.sample_rate ? event->media_config.sample_rate : 16000;
+    bool got_indices = false;
+
+    *kw_start_ms = 0;
+    *kw_end_ms = 0;
+
+    pw_log_warn("[SVA] kw_timing: data_offset=%u data_size=%u bit_width=%u channels=%u "
+                "bytes_per_frame=%u sample_rate=%u",
+                event->data_offset, event->data_size, event->media_config.bit_width,
+                channels, bytes_per_frame, sample_rate);
+
+    while (opaque != NULL && remaining >= sizeof(struct st_param_header)) {
+        struct st_param_header hdr_copy;
+        memcpy(&hdr_copy, opaque, sizeof(hdr_copy));
+        struct st_param_header *hdr = &hdr_copy;
+
+        opaque += sizeof(struct st_param_header);
+        remaining -= sizeof(struct st_param_header);
+
+        pw_log_warn("[SVA] kw_timing: TLV key_id=%u payload_size=%u remaining=%u",
+                    (unsigned)hdr->key_id, hdr->payload_size, remaining);
+
+        if (hdr->payload_size > remaining) {
+            pw_log_warn("[SVA] kw_timing: TLV payload_size %u exceeds remaining %u, stopping parse",
+                        hdr->payload_size, remaining);
             break;
         }
-        if (rc == 0)
-            continue;
 
-        if (udata->sva_rt.lab_bytes_read == 0)
-            pw_log_warn("[SVA] LAB active read: first chunk received, %zd bytes", rc);
+        if (hdr->key_id == ST_PARAM_KEY_KEYWORD_INDICES &&
+            hdr->payload_size >= sizeof(struct st_keyword_indices_info) &&
+            bytes_per_frame > 0 && sample_rate > 0) {
+            struct st_keyword_indices_info idx_copy;
+            memcpy(&idx_copy, opaque, sizeof(idx_copy));
+            struct st_keyword_indices_info *idx = &idx_copy;
 
-        if (udata->sva_rt.lab_dump_fp)
-            fwrite(chunk, 1, (size_t)rc, udata->sva_rt.lab_dump_fp);
+            pw_log_warn("[SVA] kw_timing: found ST_PARAM_KEY_KEYWORD_INDICES start_index=%u end_index=%u (bytes)",
+                        idx->start_index, idx->end_index);
 
-        udata->sva_rt.lab_bytes_read += (uint32_t)rc;
+            /* Widen product to uint64_t to prevent 32-bit integer overflow */
+            uint64_t denom = (uint64_t)sample_rate * bytes_per_frame;
+            *kw_start_ms = ((uint64_t)idx->start_index * 1000) / denom;
+            *kw_end_ms   = ((uint64_t)idx->end_index   * 1000) / denom;
+            got_indices = true;
+        }
+
+        opaque += hdr->payload_size;
+        remaining -= hdr->payload_size;
     }
 
-    udata->sva_rt.lab_draining = false;
-    pw_log_warn("[SVA] LAB drain complete: %u bytes", udata->sva_rt.lab_bytes_read);
-    if (udata->sva_rt.lab_dump_fp) {
-        fclose(udata->sva_rt.lab_dump_fp);
-        udata->sva_rt.lab_dump_fp = NULL;
-        pw_log_warn("[SVA] LAB dump: file closed, pull it off-device to verify audio");
+    if (!got_indices) {
+        pw_log_warn("[SVA] kw_timing: no ST_PARAM_KEY_KEYWORD_INDICES TLV found, "
+                    "falling back to capture_delay_ms=%d heuristic", event->capture_delay_ms);
+        *kw_end_ms = (uint64_t)(event->capture_delay_ms > 0 ? event->capture_delay_ms : 0);
+        *kw_start_ms = *kw_end_ms > 750 ? *kw_end_ms - 750 : 0;
     }
+
+    pw_log_warn("[SVA] kw_timing: result kw_start_ms=%llu kw_end_ms=%llu (source=%s)",
+                (unsigned long long)*kw_start_ms, (unsigned long long)*kw_end_ms,
+                got_indices ? "TLV" : "heuristic");
 }
 
+/* PAL's detection-callback thread entry point. */
 static int32_t sva_pal_stream_callback(pal_stream_handle_t *stream_handle,
                                     uint32_t event_id,
                                     uint32_t *event_data,
                                     uint32_t event_data_size,
                                     uint64_t cookie)
 {
-    (void)stream_handle; (void)event_data_size;
     struct pw_userdata *udata = (struct pw_userdata *)cookie;
 
-    pw_log_warn("[SVA] pal_stream_callback event_id=%u event_data=%p",
-                event_id, (void *)event_data);
+    pw_log_warn("[SVA] pal_stream_callback event_id=%u event_data=%p event_data_size=%u",
+                event_id, (void *)event_data, event_data_size);
 
     if (!udata || !event_data) {
         pw_log_warn("[SVA] pal_stream_callback: NULL udata or event_data");
+        return 0;
+    }
+
+    if (event_data_size < sizeof(struct pal_st_recognition_event)) {
+        pw_log_error("[SVA] pal_stream_callback: event_data_size=%u too small for "
+                     "pal_st_recognition_event (need %zu) dropping event",
+                     event_data_size, sizeof(struct pal_st_recognition_event));
         return 0;
     }
 
@@ -635,85 +1272,60 @@ static int32_t sva_pal_stream_callback(pal_stream_handle_t *stream_handle,
         (struct pal_st_phrase_recognition_event *)((void *)event_data);
     struct pal_st_recognition_event *event = &phrase_event->common;
 
-    pw_log_warn("[SVA] ════════════════════════════════════════");
-    pw_log_warn("[SVA] *** KEYWORD DETECTED ***");
-    pw_log_warn("[SVA]   status              = %d", event->status);
-    pw_log_warn("[SVA]   type                = %d", (int)event->type);
-    pw_log_warn("[SVA]   capture_available   = %s",
-                event->capture_available ? "true" : "false");
-    pw_log_warn("[SVA]   capture_delay_ms    = %d", event->capture_delay_ms);
-    pw_log_warn("[SVA]   capture_preamble_ms = %d", event->capture_preamble_ms);
-    pw_log_warn("[SVA]   data_size           = %u", event->data_size);
-    pw_log_warn("[SVA]   media_config.sr     = %u", event->media_config.sample_rate);
-    pw_log_warn("[SVA]   media_config.ch     = %u", event->media_config.ch_info.channels);
+    if (event->status == PAL_RECOGNITION_STATUS_ABORT) {
+        pw_log_warn("[SVA] pal_stream_callback: recognition aborted by PAL "
+                    "(status=PAL_RECOGNITION_STATUS_ABORT)  not a detection");
+        return 0;
+    }
 
     /* Extract confidence from phrase_extras[] */
     uint32_t conf = 0;
-    uint64_t kw_end_ms = 0, kw_start_ms = 0;
 
     if (event->type == PAL_SOUND_MODEL_TYPE_KEYPHRASE &&
-        phrase_event->num_phrases > 0) {
+        event_data_size >= sizeof(struct pal_st_phrase_recognition_event) &&
+        phrase_event->num_phrases > 0 &&
+        phrase_event->num_phrases <= PAL_SOUND_TRIGGER_MAX_PHRASES) {
         conf = phrase_event->phrase_extras[0].confidence_level;
-        pw_log_warn("[SVA]   phrase[0].id         = %u",
-                    phrase_event->phrase_extras[0].id);
-        pw_log_warn("[SVA]   phrase[0].confidence = %u%%", conf);
     }
 
-    /* Derive keyword window from capture timestamps */
-    kw_end_ms   = (uint64_t)(event->capture_delay_ms > 0 ? event->capture_delay_ms : 0);
-    kw_start_ms = kw_end_ms > 750 ? kw_end_ms - 750 : 0;
+    pw_log_warn("[SVA] keyword detected: confidence=%u%% capture_available=%s "
+                "capture_delay_ms=%d capture_preamble_ms=%d data_size=%u sr=%u ch=%u",
+                conf, event->capture_available ? "true" : "false",
+                event->capture_delay_ms, event->capture_preamble_ms,
+                event->data_size, event->media_config.sample_rate,
+                event->media_config.ch_info.channels);
 
-    pw_log_warn("[SVA]   kw_start = %llu ms", (unsigned long long)kw_start_ms);
-    pw_log_warn("[SVA]   kw_end   = %llu ms", (unsigned long long)kw_end_ms);
-    pw_log_warn("[SVA] ════════════════════════════════════════");
+    uint64_t kw_start_ms = 0, kw_end_ms = 0;
+    sva_parse_detection_timing(event, event_data_size, &kw_start_ms, &kw_end_ms);
 
-    /* Store in runtime state */
-    udata->sva_rt.detection_pending    = true;
-    udata->sva_rt.detection_confidence = conf;
-    udata->sva_rt.kwd_start_ts        = kw_start_ms;
-    udata->sva_rt.kwd_end_ts          = kw_end_ms;
+    struct sva_detection_payload payload = {
+        .stream_handle       = stream_handle,
+        .confidence           = conf,
+        .capture_delay_ms     = event->capture_delay_ms,
+        .capture_preamble_ms  = event->capture_preamble_ms,
+        .capture_available    = event->capture_available,
+        .kw_start_ms          = kw_start_ms,
+        .kw_end_ms            = kw_end_ms,
+    };
 
-    /* Update state machine */
-    sva_set_state(udata, SVA_STATE_DETECTED);
+    int expected = __atomic_load_n(&udata->udata_refcount, __ATOMIC_ACQUIRE);
+    do {
+        if (expected <= 0 || udata->destroying)
+            return 0;
+    } while (!__atomic_compare_exchange_n(&udata->udata_refcount, &expected, expected + 1,
+                                          false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
 
-    if (udata->sva_cfg.lab_enabled && event->capture_available) {
-          uint32_t bytes_per_ms = (udata->sva_cfg.sample_rate * udata->sva_cfg.channels *
-                                    (udata->sva_cfg.bit_width / 8)) / 1000;
-          udata->sva_rt.lab_bytes_total = bytes_per_ms * udata->sva_cfg.lab_duration;
-          udata->sva_rt.lab_bytes_read  = 0;
-          udata->sva_rt.lab_draining    = true;
-          pw_log_warn("[SVA] LAB drain armed: target=%u bytes (%u ms)",
-                      udata->sva_rt.lab_bytes_total, udata->sva_cfg.lab_duration);
-
-          if (udata->sva_rt.lab_dump_fp) {
-              fclose(udata->sva_rt.lab_dump_fp);
-              udata->sva_rt.lab_dump_fp = NULL;
-          }
-          char dump_path[320];
-          snprintf(dump_path, sizeof(dump_path), "%s/sva_lab_dump_%ld.pcm",
-                    SVA_DEBUG_DUMP_LOCATION, (long)time(NULL));
-          udata->sva_rt.lab_dump_fp = fopen(dump_path, "wb");
-          if (udata->sva_rt.lab_dump_fp) {
-              pw_log_warn("[SVA] LAB dump: writing raw PCM to %s "
-                          "(rate=%u ch=%u bits=%u)", dump_path,
-                          udata->sva_cfg.sample_rate, udata->sva_cfg.channels,
-                          udata->sva_cfg.bit_width);
-          } else {
-              pw_log_error("[SVA] LAB dump: failed to open %s: %m", dump_path);
-          }
-
-          if (udata->sva_pal_handle)
-              sva_lab_drain_now(udata);
-          else
-              udata->sva_rt.lab_draining = false;
-    } else {
-          udata->sva_rt.lab_draining = false;
+    int rc = pw_loop_invoke(pw_context_get_main_loop(udata->context),
+                            sva_handle_detection_on_loop, 0,
+                            &payload, sizeof(payload), false, udata);
+    if (rc < 0) {
+        pw_log_error("[SVA] failed to schedule detection handling: %s", spa_strerror(rc));
+        sva_udata_unref(udata); /* callback will never run, release now */
     }
-
-    sva_schedule_snapshot(udata);
 
     return 0;
 }
+
 
 static int sva_set_recognition_config(struct pw_userdata *udata)
 {
@@ -774,7 +1386,8 @@ static int sva_set_recognition_config(struct pw_userdata *udata)
     payload_ptr += sizeof(struct st_param_header);
     struct st_hist_buffer_info *hist = (struct st_hist_buffer_info *)payload_ptr;
     hist->version                   = ST_CONFIG_VERSION_V2;
-    hist->hist_buffer_duration_msec = SVA_HIST_BUFFER_DURATION_MSEC;
+    
+    hist->hist_buffer_duration_msec = udata->sva_cfg.lab_duration;
     hist->pre_roll_duration_msec    = SVA_PREROLL_DURATION_MSEC;
 
     int rc = pal_stream_set_param(udata->sva_pal_handle,
@@ -783,9 +1396,7 @@ static int sva_set_recognition_config(struct pw_userdata *udata)
     return rc;
 }
 
-/* ═══════════════════════════════════════════════════════════════
- * sva_load_sound_model() — Open PAL + Load Keyphrase Model
- * ═══════════════════════════════════════════════════════════════ */
+/* sva_load_sound_model() Open PAL + Load Keyphrase Model*/
 static int sva_load_sound_model(struct pw_userdata *udata)
 {
     int rc = 0;
@@ -831,7 +1442,7 @@ static int sva_load_sound_model(struct pw_userdata *udata)
     }
     fclose(fp);
 
-    /* 2. Open PAL Stream — WITH callback for detection events */
+    /* 2. Open PAL Stream WITH callback for detection events */
 
     if (udata->stream_attributes) {
         free(udata->stream_attributes);
@@ -912,7 +1523,7 @@ static int sva_load_sound_model(struct pw_userdata *udata)
     common_sm->vendor_uuid.node[3] = 0xd5;
     common_sm->vendor_uuid.node[4] = 0xc5;
     common_sm->vendor_uuid.node[5] = 0x1b;
-    /* phrase[0]: id=1 (PDK6 HeySnapdragon phrase ID is 1, not 0) */
+    /* Configure the keyphrase entry expected by the sound model. */
     phrase_sm->num_phrases = 1;
     phrase_sm->phrases[0].id               = SVA_PHRASE_ID;
     phrase_sm->phrases[0].recognition_mode = PAL_RECOGNITION_MODE_VOICE_TRIGGER;
@@ -920,15 +1531,17 @@ static int sva_load_sound_model(struct pw_userdata *udata)
     /* Copy .uim binary after header */
     memcpy((uint8_t *)phrase_sm + sm_hdr_size,
         udata->sva_cfg.model_data, udata->sva_cfg.model_size);
-    pw_log_warn("SVA: LOAD_SOUND_MODEL payload_size=%u sm_hdr=%zu model=%u phrase_id=1",
+    pw_log_warn("SVA: LOAD_SOUND_MODEL payload_size=%u sm_hdr=%zu "
+                "model=%u phrase_id=%u",
                 sound_model_payload->payload_size,
-                sm_hdr_size, udata->sva_cfg.model_size);
+                sm_hdr_size,
+                udata->sva_cfg.model_size,
+                SVA_PHRASE_ID);
     rc = pal_stream_set_param(udata->sva_pal_handle,
                             PAL_PARAM_ID_LOAD_SOUND_MODEL,
                             (void *)sound_model_payload);
     free(sound_model_payload);
     
-    pw_log_warn("SVA: LOAD_SOUND_MODEL rc=%d", rc);
     if (rc != 0) {
         pw_log_error("SVA: LOAD_SOUND_MODEL FAILED rc=%d", rc);
         pal_stream_close(udata->sva_pal_handle);
@@ -955,46 +1568,78 @@ static void sva_set_state(struct pw_userdata *udata, enum sva_state next_state)
     const char *state_names[] = { "IDLE", "LOADED", "ACTIVE", "DETECTED" };
     if (udata->sva_state == next_state && next_state != SVA_STATE_DETECTED)
         return;
-    pw_log_warn("SVA: [TRANSITION] %s -> %s", 
+    pw_log_warn("SVA: [TRANSITION] %s -> %s",
                 state_names[udata->sva_state], state_names[next_state]);
     udata->sva_state = next_state;
-    if (next_state == SVA_STATE_IDLE)
-        memset(udata->sva_cfg.model_path, 0, sizeof(udata->sva_cfg.model_path));
     sva_emit_props_changed(udata);
     sva_schedule_snapshot(udata);
 }
 
 
+static void sva_reset_runtime_fields(struct pw_userdata *udata)
+{
+    if (!udata->lab_mutex_inited)
+        return;
+
+    pthread_mutex_lock(&udata->lab_mutex);
+    udata->sva_rt.lab_draining          = false;
+    udata->sva_rt.lab_bytes_read        = 0;
+    udata->sva_rt.lab_bytes_total       = 0;
+    udata->sva_rt.lab_delivery_active   = false;
+    udata->sva_rt.lab_delivery_offset   = 0;
+    udata->sva_rt.lab_cache_valid       = false;
+    udata->sva_rt.detection_confidence  = 0;
+    udata->sva_rt.capture_delay_ms      = 0;
+    udata->sva_rt.capture_preamble_ms   = 0;
+    udata->sva_rt.capture_available     = false;
+    udata->sva_rt.kw_start_ms           = 0;
+    udata->sva_rt.kw_end_ms             = 0;
+    udata->sva_rt.lab_event[0]          = '\0';
+    pthread_mutex_unlock(&udata->lab_mutex);
+}
+
 static int close_pal_stream(struct pw_userdata *udata)
 {
     int rc = -1;
     if (udata->is_sva) {
+        if (udata->lab_thread_valid) {
+            pthread_mutex_lock(&udata->lab_mutex);
+            udata->lab_drain_epoch++;
+            udata->lab_cancel = true;
+            pthread_mutex_unlock(&udata->lab_mutex);
+
+            __sync_synchronize();
+            if (udata->sva_pal_handle && !udata->sva_pal_stopped) {
+                pal_stream_stop(udata->sva_pal_handle);
+                udata->sva_pal_stopped = true;
+            }
+            sva_join_lab_thread(udata, true);
+
+            pthread_mutex_lock(&udata->lab_mutex);
+            udata->lab_cancel = false;
+            pthread_mutex_unlock(&udata->lab_mutex);
+        }
         if (udata->sva_pal_handle) {
-            pal_stream_stop(udata->sva_pal_handle);
+            if (!udata->sva_pal_stopped)
+                pal_stream_stop(udata->sva_pal_handle);
             pal_stream_close(udata->sva_pal_handle);
+
+            pthread_mutex_lock(&udata->lab_mutex);
             udata->sva_pal_handle = NULL;
+            pthread_mutex_unlock(&udata->lab_mutex);
         }
-        udata->sva_rt.lab_draining = false;
-        if (udata->sva_rt.lab_dump_fp) {
-            fclose(udata->sva_rt.lab_dump_fp);
-            udata->sva_rt.lab_dump_fp = NULL;
-            pw_log_warn("[SVA] LAB dump: file closed (stream torn down "
-                        "mid-drain, %u/%u bytes captured)",
-                        udata->sva_rt.lab_bytes_read, udata->sva_rt.lab_bytes_total);
-        }
+        udata->sva_pal_stopped = false;
+        sva_reset_runtime_fields(udata);
         return 0;
     }
 
     if (udata->stream_handle) {
         pw_log_debug("closing PAL stream handle=%p offload=%d",
-                udata->stream_handle, udata->is_offload);
+                     udata->stream_handle, udata->is_offload);
         udata->pal_ready = false;
         udata->pal_wait_logged = false;
 
         if (udata->isplayback && !udata->stream_ready) {
-            /* starter thread still running inside pal_stream_start.
-             * Signal it to skip volume and exit quickly, then
-             * pal_stream_stop below will unblock it. */
             udata->stop_requested = true;
             __sync_synchronize();
             pw_log_info("playback: stop requested while starter thread running");
@@ -1009,16 +1654,15 @@ static int close_pal_stream(struct pw_userdata *udata)
             pw_log_info("capture reader thread stopped");
         }
         rc = pal_stream_stop(udata->stream_handle);
-        if (rc) {
+        if (rc)
             pw_log_error("pal_stream_stop failed for %p error %d", udata->stream_handle, rc);
-        }
         rc = pal_stream_close(udata->stream_handle);
         if (rc)
             pw_log_error("could not close sink handle %p, error %d", udata->stream_handle, rc);
         udata->stream_handle = NULL;
-    }
-    else
+    } else {
         return 0;
+    }
 
     return rc;
 }
@@ -1082,7 +1726,6 @@ static void pw_pal_stream_start(struct pw_userdata *udata)
     if (!udata->isplayback) {
         /* allocate ring buffer: 8x PAL buffer size, rounded to power-of-two */
         uint32_t ring_sz = udata->source_buf_size * 8;
-        /* round up to next power of two */
         ring_sz--;
         ring_sz |= ring_sz >> 1;
         ring_sz |= ring_sz >> 2;
@@ -1117,26 +1760,44 @@ static void pw_pal_change_stream_state(void *d, enum pw_stream_state old,
         enum pw_stream_state state, const char *error)
 {
     struct pw_userdata *udata = d;
-    
+
     switch (state) {
     case PW_STREAM_STATE_ERROR:
     case PW_STREAM_STATE_UNCONNECTED:
         if (!udata->is_sva) {
-              pw_impl_module_schedule_destroy(udata->module);
+            pw_impl_module_schedule_destroy(udata->module);
         } else {
-              pw_log_error("[SVA] stream unconnected/error — releasing PAL resources");
-              close_pal_stream(udata);
-              sva_set_state(udata, SVA_STATE_IDLE);
+            pw_log_error("[SVA] stream unconnected/error releasing PAL resources");
+            close_pal_stream(udata);
+            sva_set_state(udata, SVA_STATE_IDLE);
         }
         break;
     case PW_STREAM_STATE_PAUSED:
         if (!udata->is_sva) {
             close_pal_stream(udata);
+        } else {
+            bool was_delivering = false;
+            pthread_mutex_lock(&udata->lab_mutex);
+            if (udata->sva_rt.lab_delivery_active) {
+                udata->sva_rt.lab_delivery_active = false;
+                udata->sva_rt.lab_delivery_offset = 0;
+                was_delivering = true;
+            }
+            pthread_mutex_unlock(&udata->lab_mutex);
+            if (was_delivering) {
+                pw_log_info("[SVA] consumer disconnected mid-delivery; delivery cancelled, cache preserved");
+                sva_schedule_snapshot(udata);
+            }
         }
         break;
     case PW_STREAM_STATE_STREAMING:
         if (!udata->is_sva) {
             pw_pal_stream_start(udata);
+        } else {
+            sva_ensure_peer_listener(udata);
+            if (sva_has_active_recorder(udata))
+                sva_lab_try_auto_start(udata);
+            sva_schedule_snapshot(udata);
         }
         break;
     default:
@@ -1147,25 +1808,22 @@ static void pw_pal_change_stream_state(void *d, enum pw_stream_state old,
 static void pw_pal_process_stream(void *d)
 {
     struct pw_userdata *udata = d;
-    struct pw_buffer *buf;
+    struct pw_buffer *buf = pw_stream_dequeue_buffer(udata->stream);
     struct spa_data *bd;
-    void *data;
-    uint32_t offs, size;
-    struct pal_buffer pal_buf;
-    int rc = 0;
+    struct pal_buffer pal_buf = { 0 };
+    uint32_t size = 0;
+    bool need_publish = false;
+    int rc;
 
-    if ((buf = pw_stream_dequeue_buffer(udata->stream)) == NULL) {
-        pw_log_error("out of buffers: %m");
-        return;
-    }
-
+    if (!buf) { pw_log_error("out of buffers: %m"); return; }
+    if (!buf->buffer || buf->buffer->n_datas == 0) goto queue;
     bd = &buf->buffer->datas[0];
-    memset(&pal_buf, 0, sizeof(struct pal_buffer));
-    if (udata->isplayback) {
-        offs = SPA_MIN(bd->chunk->offset, bd->maxsize);
-        size = SPA_MIN(bd->chunk->size, bd->maxsize - offs);
-        data = SPA_PTROFF(bd->data, offs, void);
+    if (!bd->chunk || !bd->data) goto queue;
 
+    if (udata->isplayback) {
+        uint32_t offs = SPA_MIN(bd->chunk->offset, bd->maxsize);
+        size = SPA_MIN(bd->chunk->size, bd->maxsize - offs);
+        void *data = SPA_PTROFF(bd->data, offs, void);
 
         /* wait until pal_stream_start has returned in the starter thread */
         if (!udata->stream_ready) {
@@ -1188,7 +1846,7 @@ static void pw_pal_process_stream(void *d)
                     udata->pal_wait_logged = true;
                 }
             }
-            
+
             rc = pal_stream_write(udata->stream_handle, &pal_buf);
             if (udata->is_offload)
                 pw_log_debug("compressed write rc=%d requested=%u ready=%d",
@@ -1206,13 +1864,39 @@ static void pw_pal_process_stream(void *d)
                 buf->size = written / udata->frame_size;
             }
         }
+    } else if (udata->is_sva) {
+        size = buf->requested ? SPA_MIN(buf->requested * udata->frame_size, bd->maxsize) : bd->maxsize;
+
+        pthread_mutex_lock(&udata->lab_mutex);
+        if (udata->sva_rt.lab_delivery_active && udata->sva_rt.lab_cache_valid) {
+            uint32_t remaining = udata->sva_rt.lab_cache_size -
+                                 udata->sva_rt.lab_delivery_offset;
+            uint32_t copy_size = SPA_MIN(size, remaining);
+            memcpy(bd->data,
+                   udata->sva_rt.lab_cache_data + udata->sva_rt.lab_delivery_offset,
+                   copy_size);
+            udata->sva_rt.lab_delivery_offset += copy_size;
+            size = copy_size;
+            pw_log_trace("[SVA] LAB delivery progress=%u/%u",
+                        udata->sva_rt.lab_delivery_offset, udata->sva_rt.lab_cache_size);
+            if (udata->sva_rt.lab_delivery_offset >= udata->sva_rt.lab_cache_size) {
+                udata->sva_rt.lab_delivery_active = false;
+                snprintf(udata->sva_rt.lab_event, sizeof(udata->sva_rt.lab_event), "complete");
+                pw_log_info("[SVA] LAB delivery complete=%u", udata->sva_rt.lab_delivery_offset);
+                need_publish = true;
+            }
+        } else size = 0;
+        pthread_mutex_unlock(&udata->lab_mutex);
+
+        bd->chunk->offset = 0;
+        bd->chunk->size = size;
+        bd->chunk->stride = udata->frame_size;
+        buf->size = udata->frame_size ? size / udata->frame_size : 0;
     } else {
         uint32_t quantum_size = buf->requested ? buf->requested * udata->frame_size : bd->maxsize;
         uint32_t avail, to_copy;
+        void *data = bd->data;
 
-        data = bd->data;
-
-        /* Copy from ring buffer filled by the reader thread (non-blocking) */
         pthread_mutex_lock(&udata->ring_mutex);
         avail = (udata->ring_write - udata->ring_read) & (udata->ring_size - 1);
         to_copy = SPA_MIN(avail, quantum_size);
@@ -1237,31 +1921,26 @@ static void pw_pal_process_stream(void *d)
         bd->chunk->offset = 0;
         buf->size = quantum_size / udata->frame_size;
     }
-
-    /* write buffer contents here */
-    pw_stream_queue_buffer(udata->stream, buf);
+queue:
+    rc = pw_stream_queue_buffer(udata->stream, buf);
+    if (rc < 0) {
+        pw_log_error("pw_stream_queue_buffer failed: %s", spa_strerror(rc));
+    } else if (need_publish) {
+        sva_schedule_snapshot(udata);
+    }
 }
 
-/* Consolidates the load-model + recognition-config + start sequence shared by
- * module init (auto-load) and the runtime model-path reload path. */
 static int sva_start_recognition(struct pw_userdata *udata)
 {
     int rc = sva_load_sound_model(udata);
-    if (rc != 0)
-        return rc;
+    if (rc != 0) return rc;
     sva_set_state(udata, SVA_STATE_LOADED);
     rc = sva_set_recognition_config(udata);
-    if (rc != 0) {
-        close_pal_stream(udata);
-        sva_set_state(udata, SVA_STATE_IDLE);
-        return rc;
-    }
+    if (rc != 0) { close_pal_stream(udata); sva_set_state(udata, SVA_STATE_IDLE); return rc; }
     rc = pal_stream_start(udata->sva_pal_handle);
-    if (rc != 0) {
-        close_pal_stream(udata);
-        sva_set_state(udata, SVA_STATE_IDLE);
-        return rc;
-    }
+    if (rc != 0) { close_pal_stream(udata); sva_set_state(udata, SVA_STATE_IDLE); return rc; }
+    udata->sva_pal_stopped = false;
+    udata->sva_rt.last_rearm_mono_ms = sva_now_ms();
     sva_set_state(udata, SVA_STATE_ACTIVE);
     pw_log_info("[SVA] Recognition STARTED");
     return 0;
@@ -1277,10 +1956,15 @@ static void pw_pal_change_stream_param(void *data, uint32_t id, const struct spa
         return;
     }
 
-        if (udata->is_sva && id == SPA_PARAM_Props) {
+    if (udata->is_sva && id == SPA_PARAM_Props) {
         struct spa_pod_object *obj = (struct spa_pod_object *)param;
         struct spa_pod_prop *prop;
         bool model_path_updated = false;
+        bool do_reset = false;
+        bool do_restart = false;
+        bool do_acquire = false;
+        bool lab_duration_changed = false;
+
         SPA_POD_OBJECT_FOREACH(obj, prop) {
             if (prop->key == SPA_PROP_params) {
                 const struct spa_pod *iter;
@@ -1296,6 +1980,7 @@ static void pw_pal_change_stream_param(void *data, uint32_t id, const struct spa
                         break;
                     const char *str_val;
                     int32_t int_val;
+
                     if (spa_streq(key, "sva.sound.model.path") || spa_streq(key, "sva.model.path")) {
                         if (spa_pod_get_string(value, &str_val) == 0) {
                             char new_path[sizeof(udata->sva_cfg.model_path)];
@@ -1309,22 +1994,26 @@ static void pw_pal_change_stream_param(void *data, uint32_t id, const struct spa
                             }
                         }
                     } else if (spa_streq(key, "sva.confidence.level")) {
-                        int32_t conf = -1;
-                        if (spa_pod_get_int(value, &int_val) == 0)
-                            conf = int_val;
-                        else if (spa_pod_get_string(value, &str_val) == 0)
-                            conf = atoi(str_val);
-                        if (conf >= 0 && conf <= 100)
-                            udata->sva_cfg.confidence_level = (uint32_t)conf;
-                        else
-                            pw_log_error("SVA: invalid confidence level %d, ignoring", conf);
-                    } else if (spa_streq(key, "sva.lab.duration")) {
-                        if (spa_pod_get_int(value, &int_val) == 0) {
-                            if (int_val > 0 && (uint32_t)int_val <= SVA_LAB_DURATION_MAX_MS)
-                                udata->sva_cfg.lab_duration = (uint32_t)int_val;
+                        if (spa_pod_get_int(value, &int_val) == 0 && int_val >= 0 && int_val <= 100) {
+                            udata->sva_cfg.confidence_level = (uint32_t)int_val;
+                        } else if (spa_pod_get_string(value, &str_val) == 0) {
+                            char *end; long v = strtol(str_val, &end, 10);
+                            if (*str_val && *end == '\0' && v >= 0 && v <= 100)
+                                udata->sva_cfg.confidence_level = (uint32_t)v;
                             else
-                                pw_log_error("SVA: invalid LAB duration %d (max=%u), ignoring",
-                                             int_val, SVA_LAB_DURATION_MAX_MS);
+                                pw_log_error("SVA: invalid confidence level: %s", str_val);
+                        }
+                    } else if (spa_streq(key, "sva.lab.duration")) {
+                        if (spa_pod_get_int(value, &int_val) == 0 && int_val > 0 &&
+                            int_val <= SVA_LAB_DURATION_MAX_MS) {
+                            pthread_mutex_lock(&udata->lab_mutex);
+                            if (udata->sva_cfg.lab_duration != (uint32_t)int_val) {
+                                udata->sva_cfg.lab_duration = (uint32_t)int_val;
+                                lab_duration_changed = true;
+                            }
+                            pthread_mutex_unlock(&udata->lab_mutex);
+                        } else {
+                            pw_log_error("SVA: invalid LAB duration");
                         }
                     } else if (spa_streq(key, "sva.lab.enabled")) {
                         bool bool_val;
@@ -1336,53 +2025,122 @@ static void pw_pal_change_stream_param(void *data, uint32_t id, const struct spa
                         if (spa_pod_get_string(value, &str_val) == 0)
                             snprintf(udata->sva_cfg.mode, sizeof(udata->sva_cfg.mode), "%s", str_val);
                     } else if (spa_streq(key, "sva.reset")) {
-                       bool val = false;
-                       if (spa_pod_get_bool(value, &val) == 0 && val) {
-                          pw_log_warn("SVA: sva.reset requested — releasing PAL resources");
-                          close_pal_stream(udata);
-                          sva_set_state(udata, SVA_STATE_IDLE);
-                          return;
-                        }
-                   } else if (spa_streq(key, "sva.restart")) {
-                       bool val = false;
-                       if (spa_pod_get_bool(value, &val) == 0 && val) {
-                          if (udata->sva_pal_handle &&
-                              (udata->sva_state == SVA_STATE_DETECTED ||
-                               udata->sva_state == SVA_STATE_ACTIVE)) {
-                              pw_log_warn("SVA: sva.restart requested — restarting "
-                                          "recognition, model stays loaded");
-                              int rc = pal_stream_start(udata->sva_pal_handle);
-                              if (rc == 0) {
-                                  sva_set_state(udata, SVA_STATE_ACTIVE);
-                                  pw_log_warn("SVA: Recognition RESTARTED");
-                              } else {
-                                  pw_log_error("SVA: sva.restart FAILED rc=%d", rc);
-                              }
-                          } else {
-                              pw_log_warn("SVA: sva.restart requested but no model "
-                                          "loaded (state=%d) — ignoring", udata->sva_state);
-                          }
-                          return;
-                        }
-                   }
+                        bool val = false;
+                        if (spa_pod_get_bool(value, &val) == 0 && val)
+                            do_reset = true;
+                    } else if (spa_streq(key, "sva.restart")) {
+                        bool val = false;
+                        if (spa_pod_get_bool(value, &val) == 0 && val)
+                            do_restart = true;
+                    } else if (spa_streq(key, "sva.lab.acquire")) {
+                        bool val = false;
+                        if (spa_pod_get_bool(value, &val) == 0 && val)
+                            do_acquire = true;
+                    }
                     iter = value;
                 }
             }
         }
-        pw_log_warn("SVA: Props received via pw_stream param_changed");
-        pw_log_warn("SVA:   model.path = %s", udata->sva_cfg.model_path[0] ? udata->sva_cfg.model_path : "(not set)");
-        pw_log_warn("SVA:   confidence = %u", udata->sva_cfg.confidence_level);
-        /* Trigger model load if IDLE and path is set; if a new model path
-         * arrives while a previous session is LOADED/ACTIVE/DETECTED,
-         * release it first instead of silently ignoring the request. */
+
+        /* Execute actions after parsing all properties */
+        if (do_reset) {
+            pw_log_warn("SVA: sva.reset requested — releasing PAL resources");
+            close_pal_stream(udata);
+            udata->sva_cfg.model_path[0] = '\0';
+            sva_set_state(udata, SVA_STATE_IDLE);
+            return;
+        }
+
+        if (do_restart) {
+            if (udata->sva_pal_handle &&
+                (udata->sva_state == SVA_STATE_DETECTED || udata->sva_state == SVA_STATE_ACTIVE)) {
+                pw_log_warn("SVA: sva.restart requested — restarting recognition");
+
+                if (udata->lab_thread_valid) {
+                    pthread_mutex_lock(&udata->lab_mutex);
+                    udata->lab_drain_epoch++;
+                    udata->lab_cancel = true;
+                    pthread_mutex_unlock(&udata->lab_mutex);
+                    __sync_synchronize();
+                }
+
+                if (udata->sva_pal_handle && !udata->sva_pal_stopped) {
+                    pal_stream_stop(udata->sva_pal_handle);
+                    udata->sva_pal_stopped = true;
+                }
+                if (udata->lab_thread_valid) {
+                    sva_join_lab_thread(udata, true);
+                    pthread_mutex_lock(&udata->lab_mutex);
+                    udata->lab_cancel = false;
+                    pthread_mutex_unlock(&udata->lab_mutex);
+                }
+                sva_reset_runtime_fields(udata);
+                if (!udata->sva_pal_handle) {
+                    pw_log_error("SVA: sva.restart aborted — PAL stream handle was abandoned");
+                    udata->sva_cfg.model_path[0] = '\0';
+                    sva_set_state(udata, SVA_STATE_IDLE);
+                } else {
+                    int rc = sva_set_recognition_config(udata);
+                    if (rc == 0)
+                        rc = pal_stream_start(udata->sva_pal_handle);
+                    if (rc == 0) {
+                        udata->sva_pal_stopped = false;
+                        udata->sva_rt.last_rearm_mono_ms = sva_now_ms();
+                        sva_set_state(udata, SVA_STATE_ACTIVE);
+                    } else {
+                        pw_log_error("SVA: sva.restart FAILED rc=%d", rc);
+                        close_pal_stream(udata);
+                        sva_set_state(udata, SVA_STATE_IDLE);
+                    }
+                }
+            } else {
+                pw_log_warn("SVA: sva.restart requested but no model loaded (state=%d); ignoring",
+                            udata->sva_state);
+            }
+        } else if (lab_duration_changed && udata->sva_pal_handle &&
+                   (udata->sva_state == SVA_STATE_ACTIVE || udata->sva_state == SVA_STATE_DETECTED)) {
+            pw_log_info("SVA: updating PAL recognition config with new LAB duration %u ms",
+                        udata->sva_cfg.lab_duration);
+            sva_set_recognition_config(udata);
+        }
+
+        if (do_acquire) {
+            pthread_mutex_lock(&udata->lab_mutex);
+            bool has_cache = udata->sva_rt.lab_cache_valid;
+            bool is_busy = udata->sva_rt.lab_delivery_active || udata->sva_rt.lab_draining;
+            uint32_t c_size = udata->sva_rt.lab_cache_size;
+            uint32_t c_gen = udata->sva_rt.lab_cache_generation;
+
+            if (has_cache && !is_busy) {
+                udata->sva_rt.lab_delivery_active = true;
+                udata->sva_rt.lab_delivery_offset = 0;
+                snprintf(udata->sva_rt.lab_event, sizeof(udata->sva_rt.lab_event), "delivering");
+            } else if (!has_cache) {
+                /* no cache available */
+            } else {
+                snprintf(udata->sva_rt.lab_event, sizeof(udata->sva_rt.lab_event), "busy");
+            }
+            pthread_mutex_unlock(&udata->lab_mutex);
+
+            if (has_cache && !is_busy)
+                pw_log_warn("SVA: sva.lab.acquire delivering cached LAB (%u bytes, gen=%u)", c_size, c_gen);
+            else if (!has_cache)
+                pw_log_warn("SVA: sva.lab.acquire requested but no cached LAB available; ignoring");
+            else
+                pw_log_warn("SVA: sva.lab.acquire requested while delivery/drain in progress; ignoring");
+
+            sva_schedule_snapshot(udata);
+        }
+
         if (model_path_updated && udata->sva_cfg.model_path[0] != '\0' &&
             udata->sva_state != SVA_STATE_IDLE) {
-            pw_log_warn("SVA: New model path received while active (state=%d) — "
-                        "releasing previous session before reload", udata->sva_state);
+            pw_log_warn("SVA: new model path received while active (state=%d); releasing session",
+                        udata->sva_state);
             close_pal_stream(udata);
             sva_set_state(udata, SVA_STATE_IDLE);
         }
-        if (udata->sva_state == SVA_STATE_IDLE && udata->sva_cfg.model_path[0] != '\0') {
+        if (model_path_updated && udata->sva_state == SVA_STATE_IDLE &&
+            udata->sva_cfg.model_path[0] != '\0') {
             int rc = sva_start_recognition(udata);
             if (rc != 0)
                 pw_log_error("SVA: recognition start failed rc=%d", rc);
@@ -1558,13 +2316,15 @@ static int pw_pal_create_stream(struct pw_userdata *udata)
               PW_STREAM_FLAG_AUTOCONNECT |
               PW_STREAM_FLAG_NO_CONVERT |
               PW_STREAM_FLAG_MAP_BUFFERS |
-              PW_STREAM_FLAG_RT_PROCESS,
+              (udata->is_sva ? 0 : PW_STREAM_FLAG_RT_PROCESS),
               params, n_params);
-
+    if (res < 0) {
+        pw_log_error("pw_stream_connect failed: %s", spa_strerror(res));
+        return res;
+    }
     if (udata->is_offload)
         pw_stream_set_active(udata->stream, true);
-
-   return 0;
+    return 0;
 }
 
 static void pw_pal_core_error(void *data, uint32_t id, int seq, int res, const char *message)
@@ -1600,10 +2360,19 @@ static void doa_timer_set(struct pw_userdata *udata, bool enable);
 static void pw_pal_userdata_destroy(struct pw_userdata *udata)
 {
     udata->destroying = true;
+
+    if (udata->sva_node_listener_added) {
+        spa_hook_remove(&udata->sva_node_listener);
+        udata->sva_node_listener_added = false;
+    }
     close_pal_stream(udata);
     if (udata->sva_cfg.model_data) {
         free(udata->sva_cfg.model_data);
         udata->sva_cfg.model_data = NULL;
+    }
+    if (udata->sva_rt.lab_cache_data) {
+        free(udata->sva_rt.lab_cache_data);
+        udata->sva_rt.lab_cache_data = NULL;
     }
     if (udata->stream)
         pw_stream_destroy(udata->stream);
@@ -1632,6 +2401,7 @@ static void pw_pal_userdata_destroy(struct pw_userdata *udata)
         pw_core_disconnect(udata->core);
     pw_properties_free(udata->stream_props);
     pw_properties_free(udata->props);
+
     sva_udata_unref(udata);
 }
 
@@ -1767,9 +2537,10 @@ static size_t pw_stream_get_buffer_size(struct pw_userdata *udata, struct pal_me
 
         return (length/udata->frame_size) * udata->frame_size;
 }
-static void pw_pal_fill_stream_info(struct pw_userdata *udata)
+static int pw_pal_fill_stream_info(struct pw_userdata *udata)
 {
     udata->stream_attributes = calloc(1, sizeof(struct pal_stream_attributes));
+    if (!udata->stream_attributes) { pw_log_error("failed to allocate PAL stream attributes"); return -ENOMEM; }
     udata->stream_attributes->type  = udata->stream_type;
     udata->stream_attributes->flags = 0;
     if (!udata->is_sva) {
@@ -1838,6 +2609,12 @@ static void pw_pal_fill_stream_info(struct pw_userdata *udata)
 
     if (udata->pal_device) free(udata->pal_device);
     udata->pal_device = calloc(udata->no_of_devices, sizeof(struct pal_device));
+    if (!udata->pal_device) {
+    pw_log_error("failed to allocate PAL devices");
+    free(udata->stream_attributes);
+    udata->stream_attributes = NULL;
+    return -ENOMEM;
+}
 
     for (int i = 0; i < udata->no_of_devices; i++) {
         udata->pal_device[i].id = udata->pal_device_id[i];
@@ -1850,14 +2627,13 @@ static void pw_pal_fill_stream_info(struct pw_userdata *udata)
             udata->pal_device[i].config.ch_info.ch_map[1] = PAL_CHMAP_CHANNEL_FR;
             udata->pal_device[i].config.aud_fmt_id = PAL_AUDIO_FMT_PCM_S16_LE;
         } else {
-            udata->pal_device[i].config.sample_rate = PW_DEFAULT_SAMPLE_RATE;
+            udata->pal_device[i].config.sample_rate = SVA_SAMPLE_RATE;
             udata->pal_device[i].config.bit_width = SVA_BIT_WIDTH;
-            udata->pal_device[i].config.ch_info.channels = PW_DEFAULT_SAMPLE_CHANNELS;
+            udata->pal_device[i].config.ch_info.channels = SVA_CHANNELS;
             udata->pal_device[i].config.ch_info.ch_map[0] = PAL_CHMAP_CHANNEL_FL;
-            udata->pal_device[i].config.ch_info.ch_map[1] = PAL_CHMAP_CHANNEL_FR;
             udata->pal_device[i].config.aud_fmt_id = PAL_AUDIO_FMT_PCM_S16_LE;
         }
-    }
+    } return 0;
 }
 
 static inline bool pw_stream_is_running(struct pw_userdata *udata)
@@ -2125,6 +2901,7 @@ static int handle_device_connection(struct pw_userdata *udata, bool state)
         }
         return 0;
     }
+    return 0;
 }
 
 
@@ -2156,8 +2933,6 @@ static void on_jack_event(void *userdata, int fd, uint32_t mask)
     struct pw_userdata *udata = userdata;
     char name[256] = {0,};
     struct input_event ev;
-    bool connected;
-    int rc;
 
     ioctl(fd, EVIOCGNAME(sizeof(name)), name);
     if (!strstr(name, udata->jack_name))
@@ -2308,7 +3083,8 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
     udata = calloc(1, sizeof(struct pw_userdata));
     if (udata == NULL)
         return -errno;
-    udata->udata_refcount = 1;
+    udata->jack_fd = -1;
+    udata->udata_refcount = 1; 
     if (args == NULL)
         args = "";
 
@@ -2497,14 +3273,23 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
             &pw_pal_events_core, udata);
 
     if (udata->is_sva) {
-        pw_log_info("SVA: VoiceUI node initialized");
+        pw_log_warn("SVA: VoiceUI node initialized");
         udata->sva_state = SVA_STATE_IDLE;
+        pthread_mutex_init(&udata->lab_mutex, NULL);
+        {
+            pthread_condattr_t lab_cond_attr;
+            pthread_condattr_init(&lab_cond_attr);
+            pthread_condattr_setclock(&lab_cond_attr, CLOCK_MONOTONIC);
+            pthread_cond_init(&udata->lab_done_cond, &lab_cond_attr);
+            pthread_condattr_destroy(&lab_cond_attr);
+        }
+        udata->lab_mutex_inited = true;
         /* Parse SVA config from module args */
         if ((str = pw_properties_get(props, "sva.sound.model.path")) != NULL) {
             int n = snprintf(udata->sva_cfg.model_path, sizeof(udata->sva_cfg.model_path), "%s", str);
             if (n < 0 || (size_t)n >= sizeof(udata->sva_cfg.model_path)) {
-                pw_log_error("SVA: sva.sound.model.path too long (max=%zu)",
-                             sizeof(udata->sva_cfg.model_path) - 1);
+                pw_log_error("SVA: sva.sound.model.path too long (max %zu bytes)",
+                            sizeof(udata->sva_cfg.model_path) - 1);
                 res = -ENAMETOOLONG;
                 goto error;
             }
@@ -2515,19 +3300,20 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
             if (*str && *end == '\0' && v >= 0 && v <= 100) {
                 udata->sva_cfg.confidence_level = (uint32_t)v;
             } else {
-                pw_log_error("SVA: invalid sva.confidence.level '%s', using default", str);
+                pw_log_error("SVA: invalid sva.confidence.level module arg '%s', using default", str);
                 udata->sva_cfg.confidence_level = SVA_PDK_CONFIDENCE_LEVEL_DEFAULT;
             }
         } else {
             udata->sva_cfg.confidence_level = SVA_PDK_CONFIDENCE_LEVEL_DEFAULT;
         }
+
         if ((str = pw_properties_get(props, "sva.lab.duration")) != NULL) {
             char *end;
             long v = strtol(str, &end, 10);
-            if (*str && *end == '\0' && v > 0 && (uint32_t)v <= SVA_LAB_DURATION_MAX_MS) {
+            if (*str && *end == '\0' && v > 0 && v <= SVA_LAB_DURATION_MAX_MS) {
                 udata->sva_cfg.lab_duration = (uint32_t)v;
             } else {
-                pw_log_error("SVA: invalid sva.lab.duration '%s', using default", str);
+                pw_log_error("SVA: invalid sva.lab.duration module arg '%s', using default", str);
                 udata->sva_cfg.lab_duration = SVA_LAB_DURATION;
             }
         } else {
@@ -2542,20 +3328,22 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
         else
             snprintf(udata->sva_cfg.mode, sizeof(udata->sva_cfg.mode), "NLPI");
         udata->sva_cfg.sample_rate = SVA_SAMPLE_RATE;
-        udata->sva_cfg.channels = SVA_CHANNELS;
-        udata->sva_cfg.bit_width = SVA_BIT_WIDTH;
+        udata->sva_cfg.channels    = SVA_CHANNELS;
+        udata->sva_cfg.bit_width   = SVA_BIT_WIDTH;
         pw_log_info("SVA config: model=%s confidence=%u mode=%s sr=%u ch=%u",
                     udata->sva_cfg.model_path,
                     udata->sva_cfg.confidence_level,
                     udata->sva_cfg.mode,
                     udata->sva_cfg.sample_rate,
                     udata->sva_cfg.channels);
-        /* Create pw_stream for SVA with PAL's fixed capture format. */
+        /* Create the SVA PipeWire stream with PAL's fixed capture format. */
         udata->info.format = SPA_AUDIO_FORMAT_S16_LE;
         udata->info.rate = SVA_SAMPLE_RATE;
         udata->info.channels = SVA_CHANNELS;
         udata->info.position[0] = SPA_AUDIO_CHANNEL_MONO;
-        pw_pal_fill_stream_info(udata);
+        udata->frame_size = SVA_FRAME_SIZE_BYTES;
+        if ((res = pw_pal_fill_stream_info(udata)) < 0)
+            goto error;
         if ((res = pw_pal_create_stream(udata)) < 0)
             goto error;
         pw_impl_module_add_listener(module, &udata->module_listener,
@@ -2566,12 +3354,13 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
             if (rc != 0)
                 pw_log_error("SVA: auto recognition start failed rc=%d", rc);
         } else {
-            pw_log_warn("SVA: No model path — waiting for runtime trigger via pw-voiceui");
+            pw_log_warn("SVA: No model path waiting for runtime trigger via pw-voiceui");
         }
         return 0;   
     }
 
-    pw_pal_fill_stream_info(udata);
+    if ((res = pw_pal_fill_stream_info(udata)) < 0)
+        goto error;
     if ((res = pw_pal_create_stream(udata)) < 0)
         goto error;
     pw_impl_module_add_listener(module, &udata->module_listener, &pw_pal_events_module, udata);
