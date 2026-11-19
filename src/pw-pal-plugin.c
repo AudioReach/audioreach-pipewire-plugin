@@ -77,12 +77,15 @@ PW_LOG_TOPIC_STATIC(log_topic, "log:" LOG_TAG);
 #define SVA_NUM_SOUND_MODELS 3
 #define SVA_PDK_CONFIDENCE_LEVEL 40
 #define SVA_PDK_CONFIDENCE_LEVEL_DEFAULT 60
+#define SVA_HIST_BUFFER_DURATION_MSEC 1750
 #define SVA_PREROLL_DURATION_MSEC 250
 #define SVA_LAB_DRAIN_MARGIN_MS 500
 #define SVA_LAB_DURATION_MAX_MS 30000
 #define SVA_LAB_JOIN_TIMEOUT_MS 100
+#define SVA_LAB_RECORDER_GRACE_MS 300   // max time to hold delivery at offset 0
+                                        // waiting for a late-linking recorder
 #define ST_CONFIG_VERSION_V2 0x2
-#define SVA_MODEL_MAX_SIZE (16u * 1024u * 1024u)
+#define SVA_MODEL_MAX_SIZE (32u * 1024u * 1024u)
 
 
 enum sva_state{
@@ -129,6 +132,8 @@ struct sva_runtime {
       bool lab_cache_valid;           // true once a complete LAB has been cached
       bool lab_delivery_active;       // true while feeding a client from the cache
       uint32_t lab_delivery_offset;   // bytes of the cache already delivered
+      uint64_t lab_delivery_started_mono_ms; // CLOCK_MONOTONIC stamp lab_delivery_active
+                                              // was last set true
 };
 
 static uint64_t sva_now_ms(void)
@@ -246,6 +251,7 @@ static void sva_emit_props_changed(struct pw_userdata *udata);
 static void sva_udata_ref(struct pw_userdata *udata);
 static void sva_udata_unref(struct pw_userdata *udata);
 static bool sva_is_lab_cancelled(struct pw_userdata *udata);
+static struct pw_impl_node *sva_resolve_node(struct pw_userdata *udata);
 
 static void pw_pal_normalize_aac_config(struct pw_userdata *udata)
 {
@@ -456,6 +462,48 @@ static void *pw_pal_reader_thread(void *arg)
     return NULL;
 }
 
+static int sva_disconnect_recorder_links_cb(void *data, struct pw_global *global)
+{
+    struct pw_impl_node *own_node = data;
+    struct pw_impl_link *link;
+    struct pw_impl_port *out, *in;
+    struct pw_impl_node *peer_node;
+    const struct pw_properties *props;
+    const char *role;
+
+    if (!pw_global_is_type(global, PW_TYPE_INTERFACE_Link))
+        return 0;
+
+    link = pw_global_get_object(global);
+    if (!link)
+        return 0;
+
+    out = pw_impl_link_get_output(link);
+    if (!out || pw_impl_port_get_node(out) != own_node)
+        return 0;
+
+    in = pw_impl_link_get_input(link);
+    peer_node = in ? pw_impl_port_get_node(in) : NULL;
+    props = peer_node ? pw_impl_node_get_properties(peer_node) : NULL;
+    role = props ? pw_properties_get(props, PW_KEY_MEDIA_ROLE) : NULL;
+
+    /* Don't destroy VoiceUI listeners (pw-voiceui listen).
+     * Destroying peer_node forces pw-record into PW_STREAM_STATE_UNCONNECTED,
+     * causing it to flush its WAV header and exit cleanly! */
+    if (!(role && spa_streq(role, "VoiceUI")) && peer_node) {
+        pw_log_info("[SVA] Disconnecting and stopping active recorder node %p", (void *)peer_node);
+        pw_impl_node_destroy(peer_node);
+    }
+    return 0;
+}
+
+static void sva_disconnect_active_recorders(struct pw_userdata *udata)
+{
+    struct pw_impl_node *own_node = sva_resolve_node(udata);
+    if (!own_node)
+        return;
+    pw_context_for_each_global(udata->context, sva_disconnect_recorder_links_cb, own_node);
+}
 
 static int close_pal_stream(struct pw_userdata *udata);
 
@@ -546,6 +594,8 @@ static bool sva_lab_try_auto_start(struct pw_userdata *udata)
         udata->sva_rt.lab_cache_valid) {
         udata->sva_rt.lab_delivery_active = true;
         udata->sva_rt.lab_delivery_offset = 0;
+        udata->sva_rt.lab_delivery_started_mono_ms = sva_now_ms();
+        pw_stream_set_active(udata->stream, true);
         started = true;
     }
     pthread_mutex_unlock(&udata->lab_mutex);
@@ -555,6 +605,7 @@ static bool sva_lab_try_auto_start(struct pw_userdata *udata)
 struct sva_consumer_scan {
     struct pw_impl_node *own_node;
     bool has_active_recorder;
+    bool has_active_listener;
 };
 
 static int sva_scan_consumers_cb(void *data, struct pw_global *global)
@@ -584,6 +635,8 @@ static int sva_scan_consumers_cb(void *data, struct pw_global *global)
                 (role && spa_streq(role, "VoiceUI")) ? "listener" : "recorder");
     if (!(role && spa_streq(role, "VoiceUI")))
         scan->has_active_recorder = true;
+    else
+        scan->has_active_listener = true;
     return 0;
 }
 
@@ -613,29 +666,62 @@ static bool sva_has_active_recorder(struct pw_userdata *udata)
 
     scan.own_node = own_node;
     scan.has_active_recorder = false;
+    scan.has_active_listener = false;
     pw_context_for_each_global(udata->context, sva_scan_consumers_cb, &scan);
     pw_log_debug("[SVA] peer scan: node=%p -> has_active_recorder=%s",
                 own_node, scan.has_active_recorder ? "true" : "false");
     return scan.has_active_recorder;
 }
 
+static bool sva_has_active_listener(struct pw_userdata *udata)
+{
+    struct pw_impl_node *own_node = sva_resolve_node(udata);
+    struct sva_consumer_scan scan;
+
+    if (!own_node)
+        return false;
+
+    scan.own_node = own_node;
+    scan.has_active_recorder = false;
+    scan.has_active_listener = false;
+    pw_context_for_each_global(udata->context, sva_scan_consumers_cb, &scan);
+    pw_log_debug("[SVA] peer scan: node=%p -> has_active_listener=%s",
+                own_node, scan.has_active_listener ? "true" : "false");
+    return scan.has_active_listener;
+}
+
+static bool is_voiceui_listener(struct pw_impl_node *peer)
+{
+    const struct pw_properties *props = peer ? pw_impl_node_get_properties(peer) : NULL;
+    if (!props)
+        return false;
+
+    const char *role = pw_properties_get(props, PW_KEY_MEDIA_ROLE);
+    const char *app  = pw_properties_get(props, PW_KEY_APP_NAME);
+    const char *name = pw_properties_get(props, PW_KEY_NODE_NAME);
+
+    if (role && (spa_streq(role, "VoiceUI") || strstr(role, "voiceui") || strstr(role, "VoiceUI")))
+        return true;
+    if (app && (strstr(app, "voiceui") || strstr(app, "VoiceUI")))
+        return true;
+    if (name && (strstr(name, "voiceui") || strstr(name, "VoiceUI")))
+        return true;
+
+    return false;
+}
 
 static void sva_node_consumer_linked(void *data, struct pw_impl_node *peer)
 {
     struct pw_userdata *udata = data;
-    const struct pw_properties *props = pw_impl_node_get_properties(peer);
-    const char *role = props ? pw_properties_get(props, PW_KEY_MEDIA_ROLE) : NULL;
+    bool is_listener = is_voiceui_listener(peer);
 
-    pw_log_debug("[SVA] peer added: node.name=%s media.role=%s -> %s",
-                props ? pw_properties_get(props, PW_KEY_NODE_NAME) : "(null)",
-                role ? role : "(null)",
-                (role && spa_streq(role, "VoiceUI")) ? "listener" : "recorder");
+    pw_log_warn("[SVA] peer added: is_listener=%s", is_listener ? "true" : "false");
 
-    if (role && spa_streq(role, "VoiceUI"))
-        return; /* a VoiceUI listener attaching is not an implicit LAB request */
-
-    if (sva_lab_try_auto_start(udata))
-        sva_schedule_snapshot(udata);
+   
+    if (is_listener) {
+        pw_stream_set_active(udata->stream, true);
+        return;
+    }
 }
 
 static void sva_node_destroy(void *data)
@@ -762,6 +848,14 @@ static int sva_publish_snapshot_on_loop(struct spa_loop *loop, bool async,
     if (rc < 0)
         pw_log_error("[SVA] snapshot publication failed: %s", spa_strerror(rc));
 
+     if (spa_streq(lab_event_copy, "complete")) {
+         /* Don't tear down recorder peers synchronously here: the final LAB
+          * buffer was only just queued and may not have drained through the
+          * graph to the consumer yet. Flush-and-drain first; the actual
+          * disconnect happens in pw_pal_stream_drained() once PipeWire
+          * confirms nothing is left in flight. */
+         pw_stream_flush(udata->stream, true);
+     }
     sva_udata_unref(udata);
     return rc;
 }
@@ -939,8 +1033,8 @@ static int sva_lab_drain_done_on_loop(struct spa_loop *loop, bool async, uint32_
     if (udata->sva_pal_handle) {
         udata->sva_pal_stopped = true;
     }
-    if (sva_has_active_recorder(udata))
-        sva_lab_try_auto_start(udata);
+    // if (sva_has_active_recorder(udata))
+    //     sva_lab_try_auto_start(udata);
     sva_schedule_snapshot(udata);
 
     sva_udata_unref(udata);
@@ -1253,7 +1347,7 @@ static int32_t sva_pal_stream_callback(pal_stream_handle_t *stream_handle,
 {
     struct pw_userdata *udata = (struct pw_userdata *)cookie;
 
-    pw_log_warn("[SVA] pal_stream_callback event_id=%u event_data=%p event_data_size=%u",
+    pw_log_info("[SVA] pal_stream_callback event_id=%u event_data=%p event_data_size=%u",
                 event_id, (void *)event_data, event_data_size);
 
     if (!udata || !event_data) {
@@ -1288,7 +1382,7 @@ static int32_t sva_pal_stream_callback(pal_stream_handle_t *stream_handle,
         conf = phrase_event->phrase_extras[0].confidence_level;
     }
 
-    pw_log_warn("[SVA] keyword detected: confidence=%u%% capture_available=%s "
+    pw_log_info("[SVA] keyword detected: confidence=%u%% capture_available=%s "
                 "capture_delay_ms=%d capture_preamble_ms=%d data_size=%u sr=%u ch=%u",
                 conf, event->capture_available ? "true" : "false",
                 event->capture_delay_ms, event->capture_preamble_ms,
@@ -1387,7 +1481,7 @@ static int sva_set_recognition_config(struct pw_userdata *udata)
     struct st_hist_buffer_info *hist = (struct st_hist_buffer_info *)payload_ptr;
     hist->version                   = ST_CONFIG_VERSION_V2;
     
-    hist->hist_buffer_duration_msec = udata->sva_cfg.lab_duration;
+    hist->hist_buffer_duration_msec = SVA_HIST_BUFFER_DURATION_MSEC;
     hist->pre_roll_duration_msec    = SVA_PREROLL_DURATION_MSEC;
 
     int rc = pal_stream_set_param(udata->sva_pal_handle,
@@ -1531,7 +1625,7 @@ static int sva_load_sound_model(struct pw_userdata *udata)
     /* Copy .uim binary after header */
     memcpy((uint8_t *)phrase_sm + sm_hdr_size,
         udata->sva_cfg.model_data, udata->sva_cfg.model_size);
-    pw_log_warn("SVA: LOAD_SOUND_MODEL payload_size=%u sm_hdr=%zu "
+    pw_log_info("SVA: LOAD_SOUND_MODEL payload_size=%u sm_hdr=%zu "
                 "model=%u phrase_id=%u",
                 sound_model_payload->payload_size,
                 sm_hdr_size,
@@ -1548,7 +1642,7 @@ static int sva_load_sound_model(struct pw_userdata *udata)
         udata->sva_pal_handle = NULL;
         return rc;
     }
-    pw_log_warn("SVA: Sound model LOADED (KEYPHRASE type, %u bytes)", udata->sva_cfg.model_size);
+    pw_log_info("SVA: Sound model LOADED (KEYPHRASE type, %u bytes)", udata->sva_cfg.model_size);
     return 0;
 }
 
@@ -1588,6 +1682,10 @@ static void sva_reset_runtime_fields(struct pw_userdata *udata)
     udata->sva_rt.lab_delivery_active   = false;
     udata->sva_rt.lab_delivery_offset   = 0;
     udata->sva_rt.lab_cache_valid       = false;
+    udata->sva_rt.lab_cache_size        = 0; 
+    if (udata->sva_rt.lab_cache_data && udata->sva_rt.lab_cache_capacity > 0) {
+        memset(udata->sva_rt.lab_cache_data, 0, udata->sva_rt.lab_cache_capacity); 
+    }
     udata->sva_rt.detection_confidence  = 0;
     udata->sva_rt.capture_delay_ms      = 0;
     udata->sva_rt.capture_preamble_ms   = 0;
@@ -1607,14 +1705,12 @@ static int close_pal_stream(struct pw_userdata *udata)
             udata->lab_drain_epoch++;
             udata->lab_cancel = true;
             pthread_mutex_unlock(&udata->lab_mutex);
-
             __sync_synchronize();
             if (udata->sva_pal_handle && !udata->sva_pal_stopped) {
                 pal_stream_stop(udata->sva_pal_handle);
                 udata->sva_pal_stopped = true;
             }
             sva_join_lab_thread(udata, true);
-
             pthread_mutex_lock(&udata->lab_mutex);
             udata->lab_cancel = false;
             pthread_mutex_unlock(&udata->lab_mutex);
@@ -1623,13 +1719,14 @@ static int close_pal_stream(struct pw_userdata *udata)
             if (!udata->sva_pal_stopped)
                 pal_stream_stop(udata->sva_pal_handle);
             pal_stream_close(udata->sva_pal_handle);
-
             pthread_mutex_lock(&udata->lab_mutex);
             udata->sva_pal_handle = NULL;
             pthread_mutex_unlock(&udata->lab_mutex);
         }
         udata->sva_pal_stopped = false;
         sva_reset_runtime_fields(udata);
+        sva_disconnect_active_recorders(udata);
+        sva_schedule_snapshot(udata);
         return 0;
     }
 
@@ -1764,14 +1861,18 @@ static void pw_pal_change_stream_state(void *d, enum pw_stream_state old,
     switch (state) {
     case PW_STREAM_STATE_ERROR:
     case PW_STREAM_STATE_UNCONNECTED:
-        if (!udata->is_sva) {
-            pw_impl_module_schedule_destroy(udata->module);
-        } else {
-            pw_log_error("[SVA] stream unconnected/error releasing PAL resources");
+    if (!udata->is_sva) {
+        pw_impl_module_schedule_destroy(udata->module);
+    } else {
+        if (state == PW_STREAM_STATE_ERROR) {
+            pw_log_error("[SVA] stream error, releasing PAL resources");
             close_pal_stream(udata);
             sva_set_state(udata, SVA_STATE_IDLE);
+        } else {
+            pw_log_info("[SVA] stream unconnected (client detached); keeping PAL armed");
         }
-        break;
+    }
+    break;
     case PW_STREAM_STATE_PAUSED:
         if (!udata->is_sva) {
             close_pal_stream(udata);
@@ -1795,8 +1896,8 @@ static void pw_pal_change_stream_state(void *d, enum pw_stream_state old,
             pw_pal_stream_start(udata);
         } else {
             sva_ensure_peer_listener(udata);
-            if (sva_has_active_recorder(udata))
-                sva_lab_try_auto_start(udata);
+            // if (sva_has_active_recorder(udata))
+            //     sva_lab_try_auto_start(udata);
             sva_schedule_snapshot(udata);
         }
         break;
@@ -1868,7 +1969,19 @@ static void pw_pal_process_stream(void *d)
         size = buf->requested ? SPA_MIN(buf->requested * udata->frame_size, bd->maxsize) : bd->maxsize;
 
         pthread_mutex_lock(&udata->lab_mutex);
-        if (udata->sva_rt.lab_delivery_active && udata->sva_rt.lab_cache_valid) {
+        if (udata->sva_rt.lab_delivery_active && udata->sva_rt.lab_cache_valid &&
+            (sva_now_ms() - udata->sva_rt.lab_delivery_started_mono_ms) <
+                SVA_LAB_RECORDER_GRACE_MS &&
+            !sva_has_active_recorder(udata)) {
+            /* Acquire fired but the recorder (pw-record / gst-launch) hasn't
+             * linked yet — hold at offset 0 instead of advancing, otherwise
+             * these early process() calls burn through the cache with
+             * nobody attached to receive it and the recorder misses the
+             * head of the buffer once it links. */
+            size = 0;
+            if (bd->data && bd->maxsize > 0)
+                memset(bd->data, 0, SPA_MIN(bd->maxsize, 1024));
+        } else if (udata->sva_rt.lab_delivery_active && udata->sva_rt.lab_cache_valid) {
             uint32_t remaining = udata->sva_rt.lab_cache_size -
                                  udata->sva_rt.lab_delivery_offset;
             uint32_t copy_size = SPA_MIN(size, remaining);
@@ -1877,15 +1990,27 @@ static void pw_pal_process_stream(void *d)
                    copy_size);
             udata->sva_rt.lab_delivery_offset += copy_size;
             size = copy_size;
-            pw_log_trace("[SVA] LAB delivery progress=%u/%u",
+            pw_log_warn("[SVA] LAB delivery progress=%u/%u",
                         udata->sva_rt.lab_delivery_offset, udata->sva_rt.lab_cache_size);
             if (udata->sva_rt.lab_delivery_offset >= udata->sva_rt.lab_cache_size) {
                 udata->sva_rt.lab_delivery_active = false;
+                /* A delivered cache is spent: a stray peer-added event (e.g. link
+                 * renegotiation on an already-connected client) must not be able to
+                 * replay it again via sva_lab_try_auto_start() without a fresh detection.
+                 * Deactivating the stream happens in pw_pal_stream_drained(), once
+                 * pw_stream_flush() confirms this last buffer actually drained -
+                 * doing it here would risk pausing the stream before the graph has
+                 * delivered it to the recorder. */
+                //udata->sva_rt.lab_cache_valid = false;
                 snprintf(udata->sva_rt.lab_event, sizeof(udata->sva_rt.lab_event), "complete");
-                pw_log_info("[SVA] LAB delivery complete=%u", udata->sva_rt.lab_delivery_offset);
+                pw_log_warn("[SVA] LAB delivery complete=%u", udata->sva_rt.lab_delivery_offset);
                 need_publish = true;
             }
-        } else size = 0;
+         } else {
+            size = 0;
+            if (bd->data && bd->maxsize > 0)
+                memset(bd->data, 0, SPA_MIN(bd->maxsize, 1024));
+        }
         pthread_mutex_unlock(&udata->lab_mutex);
 
         bd->chunk->offset = 0;
@@ -1951,7 +2076,7 @@ static void pw_pal_change_stream_param(void *data, uint32_t id, const struct spa
     const char *error = NULL;
 
     if (param == NULL) {
-        if (id == SPA_PARAM_Format)
+        if (id == SPA_PARAM_Format && !udata->is_sva) 
             close_pal_stream(udata);
         return;
     }
@@ -2044,6 +2169,15 @@ static void pw_pal_change_stream_param(void *data, uint32_t id, const struct spa
 
         /* Execute actions after parsing all properties */
         if (do_reset) {
+            sva_reset_runtime_fields(udata);
+            pthread_mutex_lock(&udata->lab_mutex);
+            udata->sva_cfg.lab_duration = SVA_LAB_DURATION; /* default 2000 ms */
+            pthread_mutex_unlock(&udata->lab_mutex);
+
+            if (udata->sva_state == SVA_STATE_IDLE || udata->sva_pal_handle == NULL) {
+                pw_log_info("SVA: sva.reset requested but already IDLE; ignoring");
+                return;
+            }
             pw_log_warn("SVA: sva.reset requested — releasing PAL resources");
             close_pal_stream(udata);
             udata->sva_cfg.model_path[0] = '\0';
@@ -2114,20 +2248,16 @@ static void pw_pal_change_stream_param(void *data, uint32_t id, const struct spa
             if (has_cache && !is_busy) {
                 udata->sva_rt.lab_delivery_active = true;
                 udata->sva_rt.lab_delivery_offset = 0;
+                udata->sva_rt.lab_delivery_started_mono_ms = sva_now_ms();
+                pw_stream_set_active(udata->stream, true);
                 snprintf(udata->sva_rt.lab_event, sizeof(udata->sva_rt.lab_event), "delivering");
+                pw_log_warn("SVA: sva.lab.acquire replaying cached LAB (%u bytes, gen=%u)", c_size, c_gen);
             } else if (!has_cache) {
-                /* no cache available */
+                pw_log_warn("SVA: sva.lab.acquire requested but no cached LAB available; ignoring");
             } else {
-                snprintf(udata->sva_rt.lab_event, sizeof(udata->sva_rt.lab_event), "busy");
+                pw_log_warn("SVA: sva.lab.acquire requested while delivery/drain in progress; ignoring");
             }
             pthread_mutex_unlock(&udata->lab_mutex);
-
-            if (has_cache && !is_busy)
-                pw_log_warn("SVA: sva.lab.acquire delivering cached LAB (%u bytes, gen=%u)", c_size, c_gen);
-            else if (!has_cache)
-                pw_log_warn("SVA: sva.lab.acquire requested but no cached LAB available; ignoring");
-            else
-                pw_log_warn("SVA: sva.lab.acquire requested while delivery/drain in progress; ignoring");
 
             sva_schedule_snapshot(udata);
         }
@@ -2165,9 +2295,28 @@ static void pw_pal_change_stream_param(void *data, uint32_t id, const struct spa
                     pw_properties_get(udata->stream_props, "codec.type"),
                     udata->codec_sample_rate, udata->codec_channels);
         }
-        if (pw_stream_get_state(udata->stream, &error) == PW_STREAM_STATE_STREAMING &&
+        if (!udata->is_sva &&
+            pw_stream_get_state(udata->stream, &error) == PW_STREAM_STATE_STREAMING &&
             udata->stream_handle == NULL)
             pw_pal_stream_start(udata);
+    }
+}
+
+static void pw_pal_stream_drained(void *d)
+{
+    struct pw_userdata *udata = d;
+
+    /* Fires once pw_stream_flush(stream, true) confirms every buffer queued
+     * before the LAB "complete" snapshot has actually drained through the
+     * graph, so disconnecting recorders here can't cut off the tail chunk.
+     * Deactivating the stream is also deferred to here (instead of doing it
+     * synchronously in pw_pal_process_stream() the moment delivery hits
+     * lab_cache_size) so the stream stays active long enough for the flush
+     * to actually push the final buffer through. */
+    if (udata->is_sva) {
+        sva_disconnect_active_recorders(udata);
+        if (!sva_has_active_listener(udata))
+            pw_stream_set_active(udata->stream, false);
     }
 }
 
@@ -2176,7 +2325,8 @@ static const struct pw_stream_events pw_pal_stream_events = {
     .destroy = pw_pal_destroy_stream,
     .state_changed = pw_pal_change_stream_state,
     .process = pw_pal_process_stream,
-    .param_changed = pw_pal_change_stream_param
+    .param_changed = pw_pal_change_stream_param,
+    .drained = pw_pal_stream_drained
 };
 
 static const struct spa_pod *pw_pal_build_aac_format(
@@ -2322,8 +2472,12 @@ static int pw_pal_create_stream(struct pw_userdata *udata)
         pw_log_error("pw_stream_connect failed: %s", spa_strerror(res));
         return res;
     }
-    if (udata->is_offload)
+    if (udata->is_sva) {
         pw_stream_set_active(udata->stream, true);
+    } else if (udata->is_offload) {
+        pw_stream_set_active(udata->stream, true);
+    }
+
     return 0;
 }
 
@@ -3348,6 +3502,8 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
             goto error;
         pw_impl_module_add_listener(module, &udata->module_listener,
                                     &pw_pal_events_module, udata);
+        
+        sva_ensure_peer_listener(udata);
         /* Auto-load model if path provided in module args */
         if (udata->sva_state == SVA_STATE_IDLE && udata->sva_cfg.model_path[0] != '\0') {
             int rc = sva_start_recognition(udata);
