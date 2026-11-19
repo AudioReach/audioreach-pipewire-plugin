@@ -71,6 +71,7 @@ PW_LOG_TOPIC_STATIC(log_topic, "log:" LOG_TAG);
 #define SVA_SOURCE_BUF_COUNT 8
 #define SVA_BIT_WIDTH 16
 #define SVA_SAMPLE_RATE 16000
+#define SVA_CHANNELS 1
 #define SVA_LAB_DURATION 2000
 #define SVA_FRAME_SIZE_BYTES 2
 #define SVA_PHRASE_ID 1
@@ -79,7 +80,9 @@ PW_LOG_TOPIC_STATIC(log_topic, "log:" LOG_TAG);
 #define SVA_PDK_CONFIDENCE_LEVEL_DEFAULT 60
 #define SVA_HIST_BUFFER_DURATION_MSEC 1750
 #define SVA_PREROLL_DURATION_MSEC 250
+#define SVA_LAB_DURATION_MAX_MS 30000
 #define ST_CONFIG_VERSION_V2 0x2
+#define SVA_MODEL_MAX_SIZE (16u * 1024u * 1024u)
 
 
 enum sva_state{
@@ -196,6 +199,8 @@ struct pw_userdata {
     struct spa_hook          doa_ctrl_listener;
     struct spa_source       *doa_timer;
     uint32_t                 doa_poll_interval_ms;
+    bool destroying;
+    uint32_t udata_refcount;
 };
 
 static void pw_pal_normalize_aac_config(struct pw_userdata *udata)
@@ -482,28 +487,46 @@ static void pw_pal_set_volume (struct pw_userdata *udata, float gain)
 /* ═══════════════════════════════════════════════════════════════
  * SVA PAL stream callback — receives detection events from DSP
  * ═══════════════════════════════════════════════════════════════ */
-struct sva_detect_ctx {
-    uint32_t conf;
-    uint64_t kw_start_ms;
-    uint64_t kw_end_ms;
-};
+/* Reference-counted udata lifetime: the main loop may still be executing a
+ * queued pw_loop_invoke() callback referencing udata after the stream/module
+ * has started teardown, so free() is deferred until the last ref drops. */
+static void sva_udata_teardown_and_free(struct pw_userdata *udata)
+{
+    free(udata);
+}
+
+static void sva_udata_ref(struct pw_userdata *udata)
+{
+    __atomic_add_fetch(&udata->udata_refcount, 1, __ATOMIC_ACQ_REL);
+}
+
+static void sva_udata_unref(struct pw_userdata *udata)
+{
+    if (__atomic_sub_fetch(&udata->udata_refcount, 1, __ATOMIC_ACQ_REL) == 0)
+        sva_udata_teardown_and_free(udata);
+}
 
 /* Runs on the pw_stream's own loop thread (via pw_loop_invoke below) —
- * pal_stream_callback fires on PAL/GSL's callback thread, and
- * pw_stream_set_param() is not safe to call from any other thread. */
-static int sva_push_detection_on_loop(struct spa_loop *loop, bool async,
-                                       uint32_t seq, const void *data,
-                                       size_t size, void *user_data)
+ * pal_stream_callback fires on PAL/GSL's callback thread, and pw_stream
+ * param updates are not safe to call from any other thread. */
+static int sva_publish_snapshot_on_loop(struct spa_loop *loop, bool async,
+                                         uint32_t seq, const void *data,
+                                         size_t size, void *user_data)
 {
     struct pw_userdata *udata = user_data;
-    const struct sva_detect_ctx *ctx = data;
-    char conf_str[16], kws_str[24], kwe_str[24];
 
-    (void)loop; (void)async; (void)seq; (void)size;
+    (void)loop; (void)async; (void)seq; (void)data; (void)size;
 
-    snprintf(conf_str, sizeof(conf_str), "%u", ctx->conf);
-    snprintf(kws_str, sizeof(kws_str), "%llu", (unsigned long long)ctx->kw_start_ms);
-    snprintf(kwe_str, sizeof(kwe_str), "%llu", (unsigned long long)ctx->kw_end_ms);
+    if (udata->destroying)
+        goto out;
+
+    char conf_str[16], kws_str[24], kwe_str[24], lab_dur_str[16];
+    snprintf(conf_str, sizeof(conf_str), "%u", udata->sva_rt.detection_confidence);
+    snprintf(kws_str, sizeof(kws_str), "%llu",
+             (unsigned long long)udata->sva_rt.kwd_start_ts);
+    snprintf(kwe_str, sizeof(kwe_str), "%llu",
+             (unsigned long long)udata->sva_rt.kwd_end_ts);
+    snprintf(lab_dur_str, sizeof(lab_dur_str), "%u", udata->sva_cfg.lab_duration);
 
     uint8_t buf[512];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
@@ -512,16 +535,35 @@ static int sva_push_detection_on_loop(struct spa_loop *loop, bool async,
     spa_pod_builder_push_object(&b, &f[0], SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
     spa_pod_builder_prop(&b, SPA_PROP_params, 0);
     spa_pod_builder_push_struct(&b, &f[1]);
-    spa_pod_builder_string(&b, "sva.status");          spa_pod_builder_string(&b, "detected");
+    spa_pod_builder_string(&b, "sva.status");
+    spa_pod_builder_string(&b, udata->sva_rt.detection_pending ? "detected" : "idle");
     spa_pod_builder_string(&b, "sva.detect.conf");     spa_pod_builder_string(&b, conf_str);
     spa_pod_builder_string(&b, "sva.detect.kw_start"); spa_pod_builder_string(&b, kws_str);
     spa_pod_builder_string(&b, "sva.detect.kw_end");   spa_pod_builder_string(&b, kwe_str);
+    spa_pod_builder_string(&b, "sva.lab.duration");    spa_pod_builder_string(&b, lab_dur_str);
     spa_pod_builder_pop(&b, &f[1]);
     const struct spa_pod *pod = spa_pod_builder_pop(&b, &f[0]);
 
-    pw_stream_set_param(udata->stream, SPA_PARAM_Props, pod);
-    pw_log_warn("[SVA] Detection event pushed to client via SPA_PROP_params");
+    pw_stream_update_params(udata->stream, &pod, 1);
+    pw_log_warn("[SVA] Detection snapshot pushed to client via pw_stream_update_params");
+
+out:
+    sva_udata_unref(udata);
     return 0;
+}
+
+/* Marshals a detection/state snapshot onto the main loop. Takes a ref so
+ * udata stays valid even if teardown races ahead of the queued callback. */
+static void sva_schedule_snapshot(struct pw_userdata *udata)
+{
+    if (!udata || !udata->context || udata->destroying)
+        return;
+
+    sva_udata_ref(udata);
+    if (pw_loop_invoke(pw_context_get_main_loop(udata->context),
+                        sva_publish_snapshot_on_loop, 0, NULL, 0,
+                        false, udata) < 0)
+        sva_udata_unref(udata);
 }
 
 #define SVA_LAB_READ_CHUNK 4096
@@ -668,14 +710,7 @@ static int32_t sva_pal_stream_callback(pal_stream_handle_t *stream_handle,
           udata->sva_rt.lab_draining = false;
     }
 
-    struct sva_detect_ctx ctx = {
-        .conf        = conf,
-        .kw_start_ms = kw_start_ms,
-        .kw_end_ms   = kw_end_ms,
-    };
-    pw_loop_invoke(pw_context_get_main_loop(udata->context),
-                   sva_push_detection_on_loop, 0, &ctx, sizeof(ctx),
-                   false, udata);
+    sva_schedule_snapshot(udata);
 
     return 0;
 }
@@ -763,6 +798,12 @@ static int sva_load_sound_model(struct pw_userdata *udata)
         return -errno;
     }
 
+    if (st.st_size <= 0 || (uint64_t)st.st_size > SVA_MODEL_MAX_SIZE) {
+        pw_log_error("SVA: model %s has invalid size %lld (max %u bytes)",
+                    udata->sva_cfg.model_path, (long long)st.st_size, SVA_MODEL_MAX_SIZE);
+        return -EINVAL;
+    }
+
     udata->sva_cfg.model_size = (uint32_t)st.st_size;
 
     if (udata->sva_cfg.model_data) {
@@ -797,6 +838,10 @@ static int sva_load_sound_model(struct pw_userdata *udata)
         udata->stream_attributes = NULL;
     }
     udata->stream_attributes = calloc(1, sizeof(struct pal_stream_attributes));
+    if (udata->stream_attributes == NULL) {
+        pw_log_error("SVA: failed to allocate stream attributes: %m");
+        return -ENOMEM;
+    }
     struct pal_stream_attributes *stream_attr = udata->stream_attributes;
     memset(stream_attr, 0, sizeof(*stream_attr));
     stream_attr->type                                = PAL_STREAM_VOICE_UI;
@@ -805,8 +850,8 @@ static int sva_load_sound_model(struct pw_userdata *udata)
     stream_attr->direction                           = PAL_AUDIO_INPUT;
     stream_attr->in_media_config.sample_rate         = udata->sva_cfg.sample_rate ? udata->sva_cfg.sample_rate : SVA_SAMPLE_RATE;
     stream_attr->in_media_config.bit_width           = SVA_BIT_WIDTH;
-    stream_attr->in_media_config.aud_fmt_id          = PAL_AUDIO_FMT_DEFAULT_PCM;
-    stream_attr->in_media_config.ch_info.channels    = udata->sva_cfg.channels ? udata->sva_cfg.channels : 1;
+    stream_attr->in_media_config.aud_fmt_id          = PAL_AUDIO_FMT_PCM_S16_LE;
+    stream_attr->in_media_config.ch_info.channels    = udata->sva_cfg.channels ? udata->sva_cfg.channels : SVA_CHANNELS;
     stream_attr->in_media_config.ch_info.ch_map[0]   = PAL_CHMAP_CHANNEL_FL;
 
     /* Build pal_device fresh */
@@ -816,14 +861,19 @@ static int sva_load_sound_model(struct pw_userdata *udata)
     }
     udata->no_of_devices = 1;
     udata->pal_device = calloc(1, sizeof(struct pal_device));
+    if (udata->pal_device == NULL) {
+        pw_log_error("SVA: failed to allocate PAL device: %m");
+        free(udata->stream_attributes);
+        udata->stream_attributes = NULL;
+        return -ENOMEM;
+    }
     memset(udata->pal_device, 0, sizeof(struct pal_device));
     udata->pal_device->id                      = PAL_DEVICE_IN_HANDSET_VA_MIC;
-    udata->pal_device->config.sample_rate      = PW_DEFAULT_SAMPLE_RATE;
+    udata->pal_device->config.sample_rate      = SVA_SAMPLE_RATE;
     udata->pal_device->config.bit_width        = SVA_BIT_WIDTH;
-    udata->pal_device->config.ch_info.channels = udata->sva_cfg.channels ? udata->sva_cfg.channels : 1;
+    udata->pal_device->config.ch_info.channels = SVA_CHANNELS;
     udata->pal_device->config.ch_info.ch_map[0] = PAL_CHMAP_CHANNEL_FL;
-    udata->pal_device->config.ch_info.ch_map[1] = PAL_CHMAP_CHANNEL_FR;
-    udata->pal_device->config.aud_fmt_id       = PAL_AUDIO_FMT_DEFAULT_PCM;
+    udata->pal_device->config.aud_fmt_id       = PAL_AUDIO_FMT_PCM_S16_LE;
 
     rc = pal_stream_open(stream_attr, udata->no_of_devices, udata->pal_device,
                         0, NULL,
@@ -831,7 +881,7 @@ static int sva_load_sound_model(struct pw_userdata *udata)
                         &udata->sva_pal_handle);
     if (rc != 0 || !udata->sva_pal_handle) {
         pw_log_error("SVA: pal_stream_open FAILED rc=%d", rc);
-        return rc;
+        return rc ? rc : -EIO;
     }
 
     /* 3. Build pal_st_phrase_sound_model (KEYPHRASE type) */
@@ -890,36 +940,6 @@ static int sva_load_sound_model(struct pw_userdata *udata)
 }
 
 
-/* SPA node methods for SVA — enables spa_node_emit_param_changed */
-
-static int sva_node_add_listener(void *object,
-                                 struct spa_hook *listener,
-                                 const struct spa_node_events *events,
-                                 void *data)
-{
-    struct pw_userdata *udata = object;
-    struct spa_hook_list save;
-    spa_hook_list_isolate(&udata->hooks, &save, listener, events, data);
-   
-    struct spa_param_info param_info[2];
-    param_info[0] = SPA_PARAM_INFO(SPA_PARAM_Props, SPA_PARAM_INFO_READ | SPA_PARAM_INFO_SERIAL);
-    param_info[0].user = udata->props_serial;
-    param_info[1] = SPA_PARAM_INFO(SPA_PARAM_EnumFormat, SPA_PARAM_INFO_READ);
-    struct spa_node_info ninfo = SPA_NODE_INFO_INIT();
-    ninfo.max_output_ports = 1;
-    ninfo.change_mask = SPA_NODE_CHANGE_MASK_FLAGS | SPA_NODE_CHANGE_MASK_PARAMS;
-    ninfo.flags = SPA_NODE_FLAG_RT;
-    ninfo.params = param_info;
-    ninfo.n_params = 2;
-
-    spa_node_emit_info(&udata->hooks, &ninfo);
-    spa_hook_list_join(&udata->hooks, &save);
-
-    pw_log_warn("SVA: Node listener added and initial info emitted");
-    return 0;
-}
-
-
 static void sva_emit_props_changed(struct pw_userdata *udata)
 {
     const char *state_names[] = { "idle", "loaded", "active", "detected" };
@@ -941,333 +961,9 @@ static void sva_set_state(struct pw_userdata *udata, enum sva_state next_state)
     if (next_state == SVA_STATE_IDLE)
         memset(udata->sva_cfg.model_path, 0, sizeof(udata->sva_cfg.model_path));
     sva_emit_props_changed(udata);
+    sva_schedule_snapshot(udata);
 }
 
-static int sva_node_set_param(void *object, uint32_t id,
-                              uint32_t flags, const struct spa_pod *param)
-{
-    struct pw_userdata *udata = object;
-
-    if (id != SPA_PARAM_Props || param == NULL)
-        return 0;
-
-    /* Parse props from POD */
-    struct spa_pod_object *obj = (struct spa_pod_object *)param;
-    struct spa_pod_prop *prop;
-    bool model_path_updated = false;
-
-    SPA_POD_OBJECT_FOREACH(obj, prop) {
-        if (prop->key == SPA_PROP_params) {
-            const struct spa_pod *iter;
-            const struct spa_pod *params_struct = &prop->value;
-
-            if (!spa_pod_is_struct(params_struct))
-                continue;
-
-            SPA_POD_STRUCT_FOREACH(params_struct, iter) {
-                const char *key;
-                if (spa_pod_get_string(iter, &key) < 0)
-                    break;
-
-                const struct spa_pod *value = spa_pod_next(iter);
-                if (!value)
-                    break;
-
-                const char *str_val;
-                int32_t int_val;
-
-                if (spa_streq(key, "sva.sound.model.path") || spa_streq(key, "sva.model.path")) {
-                    if (spa_pod_get_string(value, &str_val) == 0) {
-                        snprintf(udata->sva_cfg.model_path, sizeof(udata->sva_cfg.model_path), "%s", str_val);
-                        model_path_updated = true;
-                    }
-                } else if (spa_streq(key, "sva.confidence.level")) {
-                    if (spa_pod_get_int(value, &int_val) == 0)
-                        udata->sva_cfg.confidence_level = int_val;
-                    else if (spa_pod_get_string(value, &str_val) == 0)
-                        udata->sva_cfg.confidence_level = atoi(str_val);
-                } else if (spa_streq(key, "sva.lab.duration")) {
-                    if (spa_pod_get_int(value, &int_val) == 0)
-                        udata->sva_cfg.lab_duration = int_val;
-                    else if (spa_pod_get_string(value, &str_val) == 0)
-                        udata->sva_cfg.lab_duration = atoi(str_val);
-                } else if (spa_streq(key, "sva.lab.enabled")) {
-                    if (spa_pod_get_string(value, &str_val) == 0)
-                        udata->sva_cfg.lab_enabled = spa_streq(str_val, "true");
-                } else if (spa_streq(key, "sva.mode")) {
-                    if (spa_pod_get_string(value, &str_val) == 0)
-                        snprintf(udata->sva_cfg.mode, sizeof(udata->sva_cfg.mode), "%s", str_val);
-                } else if (spa_streq(key, "sva.reset")) {
-                      bool val = false;
-                      if (spa_pod_get_bool(value, &val) == 0 && val) {
-                          pw_log_warn("SVA: sva.reset requested — releasing PAL resources");
-                          close_pal_stream(udata);
-                          sva_set_state(udata, SVA_STATE_IDLE);
-                          return 0;
-                      }
-                } else if (spa_streq(key, "sva.restart")) {
-                      bool val = false;
-                      if (spa_pod_get_bool(value, &val) == 0 && val) {
-                          if (udata->sva_pal_handle &&
-                              (udata->sva_state == SVA_STATE_DETECTED ||
-                               udata->sva_state == SVA_STATE_ACTIVE)) {
-                              pw_log_warn("SVA: sva.restart requested — restarting "
-                                          "recognition, model stays loaded");
-                              int rc = pal_stream_start(udata->sva_pal_handle);
-                              if (rc == 0) {
-                                  sva_set_state(udata, SVA_STATE_ACTIVE);
-                                  pw_log_warn("SVA: Recognition RESTARTED");
-                              } else {
-                                  pw_log_error("SVA: sva.restart FAILED rc=%d", rc);
-                              }
-                          } else {
-                              pw_log_warn("SVA: sva.restart requested but no model "
-                                          "loaded (state=%d) — ignoring", udata->sva_state);
-                          }
-                          return 0;
-                      }
-                }
-
-                iter = value;
-            }
-        }
-    }
-
-    pw_log_warn("SVA: ===== Props received (via spa_node) =====");
-    pw_log_warn("SVA:   model.path       = %s",
-                udata->sva_cfg.model_path[0] ? udata->sva_cfg.model_path : "(not set)");
-    pw_log_warn("SVA:   confidence.level = %u", udata->sva_cfg.confidence_level);
-    pw_log_warn("SVA:   lab.enabled      = %d", udata->sva_cfg.lab_enabled);
-    pw_log_warn("SVA:   lab.duration     = %u", udata->sva_cfg.lab_duration);
-    pw_log_warn("SVA:   mode             = %s", udata->sva_cfg.mode);
-    pw_log_warn("SVA: ==========================================");
-
-    if (model_path_updated && udata->sva_cfg.model_path[0] != '\0' &&
-        udata->sva_state != SVA_STATE_IDLE) {
-        pw_log_warn("SVA: New model path received while active (state=%d) — "
-                    "releasing previous session before reload", udata->sva_state);
-        close_pal_stream(udata);
-        sva_set_state(udata, SVA_STATE_IDLE);
-    }
-
-    if (udata->sva_state == SVA_STATE_IDLE && udata->sva_cfg.model_path[0] != '\0') {
-        int rc = sva_load_sound_model(udata);
-        if (rc != 0) {
-            pw_log_error("SVA: Model load FAILED (rc=%d), staying IDLE", rc);
-            sva_emit_props_changed(udata);
-            return rc;
-        }
-        sva_set_state(udata, SVA_STATE_LOADED);
-        pw_log_warn("SVA: Sound model LOADED to ADSP successfully");
-                 /* ──── Recognition Config with Opaque Data ──── */
-        
-        {
-            uint32_t num_phrases = 1;
-
-            uint32_t opaque_size = sizeof(struct st_param_header) +
-                                sizeof(struct st_confidence_levels_info_v2) +
-                                sizeof(struct st_param_header) +
-                                sizeof(struct st_hist_buffer_info);
-
-            uint32_t rc_config_size = sizeof(struct pal_st_recognition_config) + opaque_size;
-
-            pal_param_payload *rec_payload = calloc(1,
-                sizeof(pal_param_payload) + rc_config_size);
-            if (!rec_payload) {
-                pw_log_error("SVA: OOM for rec config");
-                pal_stream_close(udata->sva_pal_handle);
-                udata->sva_pal_handle = NULL;
-                return -ENOMEM;
-            }
-            
-            rec_payload->payload_size = sizeof(pal_param_payload) + rc_config_size;
-
-            struct pal_st_recognition_config *rec_cfg =
-                (struct pal_st_recognition_config *)rec_payload->payload;
-
-            rec_cfg->capture_handle    = 0;
-            rec_cfg->capture_device    = PAL_DEVICE_IN_HANDSET_VA_MIC;
-            rec_cfg->capture_requested = udata->sva_cfg.lab_enabled ? 1 : 0;
-            rec_cfg->num_phrases       = num_phrases;
-            rec_cfg->data_size         = opaque_size;
-            rec_cfg->data_offset       = sizeof(struct pal_st_recognition_config);
-            rec_cfg->callback          = NULL;
-            rec_cfg->cookie            = (uint8_t *)udata;
-
-            /* phrase[0]: id=1, num_levels=0 */
-            rec_cfg->phrases[0].id               = SVA_PHRASE_ID;
-            rec_cfg->phrases[0].recognition_modes = PAL_RECOGNITION_MODE_VOICE_TRIGGER;
-            rec_cfg->phrases[0].confidence_level  = udata->sva_cfg.confidence_level;
-            rec_cfg->phrases[0].num_levels        = 0;  /* no user verification */
-
-            /* Opaque: confidence levels */
-            uint8_t *payload_ptr = (uint8_t *)rec_cfg + rec_cfg->data_offset;
-
-            struct st_param_header *hdr = (struct st_param_header *)payload_ptr;
-            hdr->key_id       = ST_PARAM_KEY_CONFIDENCE_LEVELS;
-            hdr->payload_size = sizeof(struct st_confidence_levels_info_v2);
-            payload_ptr += sizeof(struct st_param_header);
-
-            struct st_confidence_levels_info_v2 *conf_info =
-                (struct st_confidence_levels_info_v2 *)payload_ptr;
-            conf_info->version          = ST_CONFIG_VERSION_V2;
-            conf_info->num_sound_models = SVA_NUM_SOUND_MODELS;  /* GMM + PDK + USER */
-
-            /* GMM */
-            conf_info->conf_levels[0].sm_id         = ST_SM_ID_SVA_F_STAGE_GMM;
-            conf_info->conf_levels[0].num_kw_levels = num_phrases;
-            conf_info->conf_levels[0].kw_levels[0].kw_level       = (int32_t)udata->sva_cfg.confidence_level;
-            conf_info->conf_levels[0].kw_levels[0].num_user_levels = 0;
-
-            /* PDK */
-            conf_info->conf_levels[1].sm_id         = ST_SM_ID_SVA_S_STAGE_PDK;
-            conf_info->conf_levels[1].num_kw_levels = num_phrases;
-            conf_info->conf_levels[1].kw_levels[0].kw_level       = SVA_PDK_CONFIDENCE_LEVEL;
-            conf_info->conf_levels[1].kw_levels[0].num_user_levels = 0;
-
-            /* USER */
-            conf_info->conf_levels[2].sm_id         = ST_SM_ID_SVA_S_STAGE_USER;
-            conf_info->conf_levels[2].num_kw_levels = num_phrases;
-            conf_info->conf_levels[2].kw_levels[0].kw_level       = 0;
-            conf_info->conf_levels[2].kw_levels[0].num_user_levels = 0;
-
-            payload_ptr += sizeof(struct st_confidence_levels_info_v2);
-
-            /* Opaque: history buffer */
-            hdr = (struct st_param_header *)payload_ptr;
-            hdr->key_id       = ST_PARAM_KEY_HISTORY_BUFFER_CONFIG;
-            hdr->payload_size = sizeof(struct st_hist_buffer_info);
-            payload_ptr += sizeof(struct st_param_header);
-
-            struct st_hist_buffer_info *hist = (struct st_hist_buffer_info *)payload_ptr;
-            hist->version                   = ST_CONFIG_VERSION_V2;
-            hist->hist_buffer_duration_msec = SVA_HIST_BUFFER_DURATION_MSEC;
-            hist->pre_roll_duration_msec    = SVA_PREROLL_DURATION_MSEC;
-
-            pw_log_warn("SVA: RecConfig: conf=%u lab=%d hist=%dms num_models=%d phrase_id=%d",
-                        udata->sva_cfg.confidence_level, udata->sva_cfg.lab_enabled,
-                        SVA_HIST_BUFFER_DURATION_MSEC, SVA_NUM_SOUND_MODELS, SVA_PHRASE_ID);
-
-            rc = pal_stream_set_param(udata->sva_pal_handle,
-                                    PAL_PARAM_ID_RECOGNITION_CONFIG,
-                                    rec_payload);
-            free(rec_payload);
-            if (rc != 0) {
-                pw_log_error("SVA: RECOGNITION_CONFIG FAILED rc=%d", rc);
-                pal_stream_close(udata->sva_pal_handle);
-                udata->sva_pal_handle = NULL;
-                return rc;
-            }
-            pw_log_warn("SVA: Recognition config set successfully");
-        }
-        /* ──── END Recognition Config ──── */
-        /* 5. Start recognition — arms DSP for keyword detection */
-        pw_log_warn("SVA: pal_stream_start enter");
-        rc = pal_stream_start(udata->sva_pal_handle);
-        if (rc != 0) {
-            pw_log_error("SVA: pal_stream_start FAILED rc=%d", rc);
-            pal_stream_close(udata->sva_pal_handle);
-            udata->sva_pal_handle = NULL;
-            return rc;
-        }
-        sva_set_state(udata, SVA_STATE_ACTIVE);
-        pw_log_warn("SVA: Recognition STARTED — listening for keyword");
-        return 0;
-    }
-
-    sva_emit_props_changed(udata);
-
-    return 0;
-}
-
-static int sva_node_enum_params(void *object, int seq,
-                                uint32_t id, uint32_t start, uint32_t num,
-                                const struct spa_pod *filter)
-{
-    struct pw_userdata *udata = object;
-    uint8_t buf[1024];
-    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
-    struct spa_result_node_params result;
-
-    result.id = id;
-    result.next = start;
-
-    if (id == SPA_PARAM_Props && start == 0) {
-        struct spa_pod_frame f[2];
-
-        spa_pod_builder_push_object(&b, &f[0], SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
-        spa_pod_builder_prop(&b, SPA_PROP_params, 0);
-        spa_pod_builder_push_struct(&b, &f[1]);
-            spa_pod_builder_string(&b, "sva.state");
-            switch (udata->sva_state) {
-            case SVA_STATE_IDLE:    spa_pod_builder_string(&b, "idle"); break;
-            case SVA_STATE_LOADED:  spa_pod_builder_string(&b, "loaded"); break;
-            case SVA_STATE_ACTIVE:  spa_pod_builder_string(&b, "active"); break;
-            case SVA_STATE_DETECTED: spa_pod_builder_string(&b, "detected"); break;
-            default:                spa_pod_builder_string(&b, "unknown"); break;
-            }
-            spa_pod_builder_string(&b, "sva.model.path");
-            spa_pod_builder_string(&b, udata->sva_cfg.model_path[0]
-                                        ? udata->sva_cfg.model_path : "(none)");
-            spa_pod_builder_string(&b, "sva.confidence.level");
-            spa_pod_builder_int(&b, udata->sva_cfg.confidence_level);
-            spa_pod_builder_string(&b, "sva.mode");
-            spa_pod_builder_string(&b, udata->sva_cfg.mode);
-        spa_pod_builder_pop(&b, &f[1]);
-        result.param = spa_pod_builder_pop(&b, &f[0]);
-        result.next++;
-        spa_node_emit_result(&udata->hooks, seq, 0, SPA_RESULT_TYPE_NODE_PARAMS, &result);
-    }
-
-    if (id == SPA_PARAM_EnumFormat && start == 0) {
-        result.param = spa_format_audio_raw_build(&b, id, &(struct spa_audio_info_raw) {
-            .format = SPA_AUDIO_FORMAT_S16_LE,
-            .rate = udata->sva_cfg.sample_rate,
-            .channels = udata->sva_cfg.channels,
-            .position = { SPA_AUDIO_CHANNEL_MONO },
-        });
-        result.next++;
-        spa_node_emit_result(&udata->hooks, seq, 0, SPA_RESULT_TYPE_NODE_PARAMS, &result);
-    }
-
-    return 0;
-}
-
-static const struct spa_node_methods sva_node_impl = {
-    SPA_VERSION_NODE_METHODS,
-    .add_listener = sva_node_add_listener,
-    .set_param = sva_node_set_param,
-    .enum_params = sva_node_enum_params,
-};
-
-static int sva_create_impl_node(struct pw_userdata *udata)
-{
-    struct pw_properties *node_props;
-    spa_hook_list_init(&udata->hooks);
-    node_props = pw_properties_new(
-        PW_KEY_NODE_NAME, "pal_source_voice_ui",
-        PW_KEY_NODE_DESCRIPTION, "PAL SVA Voice Activation",
-        PW_KEY_MEDIA_CLASS, "Audio/Source/Virtual",
-        "node.autoconnect", "false",
-        "priority.session", "0",
-        PW_KEY_MEDIA_ROLE, "VoiceUI",
-        PW_KEY_NODE_VIRTUAL, "true",
-        NULL);
-    udata->impl_node = pw_context_create_node(udata->context, node_props, 0);
-    udata->node_iface = SPA_INTERFACE_INIT(SPA_TYPE_INTERFACE_Node, SPA_VERSION_NODE, &sva_node_impl, udata);
-    pw_impl_node_set_implementation(udata->impl_node, (struct spa_node *)&udata->node_iface);
-    pw_impl_node_register(udata->impl_node, NULL);
-    /* Initialize IDs and Metadata */
-    udata->sva_node_id = pw_global_get_id(pw_impl_node_get_global(udata->impl_node));
-    udata->sva_metadata = pw_context_create_metadata(udata->context, "sva.events", NULL, 0);
-    if (udata->sva_metadata) {
-        pw_impl_metadata_register(udata->sva_metadata, NULL);
-        /* Push initial IDLE state to metadata bus */
-        sva_emit_props_changed(udata);
-    }
-    pw_log_warn("SVA: Node (id=%u) and Metadata registered", udata->sva_node_id);
-    return 0;
-}
 
 static int close_pal_stream(struct pw_userdata *udata)
 {
@@ -1546,6 +1242,31 @@ static void pw_pal_process_stream(void *d)
     pw_stream_queue_buffer(udata->stream, buf);
 }
 
+/* Consolidates the load-model + recognition-config + start sequence shared by
+ * module init (auto-load) and the runtime model-path reload path. */
+static int sva_start_recognition(struct pw_userdata *udata)
+{
+    int rc = sva_load_sound_model(udata);
+    if (rc != 0)
+        return rc;
+    sva_set_state(udata, SVA_STATE_LOADED);
+    rc = sva_set_recognition_config(udata);
+    if (rc != 0) {
+        close_pal_stream(udata);
+        sva_set_state(udata, SVA_STATE_IDLE);
+        return rc;
+    }
+    rc = pal_stream_start(udata->sva_pal_handle);
+    if (rc != 0) {
+        close_pal_stream(udata);
+        sva_set_state(udata, SVA_STATE_IDLE);
+        return rc;
+    }
+    sva_set_state(udata, SVA_STATE_ACTIVE);
+    pw_log_info("[SVA] Recognition STARTED");
+    return 0;
+}
+
 static void pw_pal_change_stream_param(void *data, uint32_t id, const struct spa_pod *param) {
     struct pw_userdata *udata = data;
     const char *error = NULL;
@@ -1577,19 +1298,39 @@ static void pw_pal_change_stream_param(void *data, uint32_t id, const struct spa
                     int32_t int_val;
                     if (spa_streq(key, "sva.sound.model.path") || spa_streq(key, "sva.model.path")) {
                         if (spa_pod_get_string(value, &str_val) == 0) {
-                            snprintf(udata->sva_cfg.model_path, sizeof(udata->sva_cfg.model_path), "%s", str_val);
-                            model_path_updated = true;
+                            char new_path[sizeof(udata->sva_cfg.model_path)];
+                            int n = snprintf(new_path, sizeof(new_path), "%s", str_val);
+                            if (n < 0 || (size_t)n >= sizeof(new_path)) {
+                                pw_log_error("SVA: model path too long (max=%zu), ignoring: %s",
+                                             sizeof(new_path) - 1, str_val);
+                            } else {
+                                memcpy(udata->sva_cfg.model_path, new_path, (size_t)n + 1);
+                                model_path_updated = true;
+                            }
                         }
                     } else if (spa_streq(key, "sva.confidence.level")) {
+                        int32_t conf = -1;
                         if (spa_pod_get_int(value, &int_val) == 0)
-                            udata->sva_cfg.confidence_level = int_val;
+                            conf = int_val;
                         else if (spa_pod_get_string(value, &str_val) == 0)
-                            udata->sva_cfg.confidence_level = atoi(str_val);
+                            conf = atoi(str_val);
+                        if (conf >= 0 && conf <= 100)
+                            udata->sva_cfg.confidence_level = (uint32_t)conf;
+                        else
+                            pw_log_error("SVA: invalid confidence level %d, ignoring", conf);
                     } else if (spa_streq(key, "sva.lab.duration")) {
-                        if (spa_pod_get_int(value, &int_val) == 0)
-                            udata->sva_cfg.lab_duration = int_val;
+                        if (spa_pod_get_int(value, &int_val) == 0) {
+                            if (int_val > 0 && (uint32_t)int_val <= SVA_LAB_DURATION_MAX_MS)
+                                udata->sva_cfg.lab_duration = (uint32_t)int_val;
+                            else
+                                pw_log_error("SVA: invalid LAB duration %d (max=%u), ignoring",
+                                             int_val, SVA_LAB_DURATION_MAX_MS);
+                        }
                     } else if (spa_streq(key, "sva.lab.enabled")) {
-                        if (spa_pod_get_string(value, &str_val) == 0)
+                        bool bool_val;
+                        if (spa_pod_get_bool(value, &bool_val) == 0)
+                            udata->sva_cfg.lab_enabled = bool_val;
+                        else if (spa_pod_get_string(value, &str_val) == 0)
                             udata->sva_cfg.lab_enabled = spa_streq(str_val, "true");
                     } else if (spa_streq(key, "sva.mode")) {
                         if (spa_pod_get_string(value, &str_val) == 0)
@@ -1642,22 +1383,9 @@ static void pw_pal_change_stream_param(void *data, uint32_t id, const struct spa
             sva_set_state(udata, SVA_STATE_IDLE);
         }
         if (udata->sva_state == SVA_STATE_IDLE && udata->sva_cfg.model_path[0] != '\0') {
-            int rc = sva_load_sound_model(udata);
-            if (rc == 0) {
-                sva_set_state(udata, SVA_STATE_LOADED);
-                rc = sva_set_recognition_config(udata);
-                if (rc != 0) {
-                    pw_log_error("SVA: RECOGNITION_CONFIG FAILED rc=%d", rc);
-                    pal_stream_close(udata->sva_pal_handle);
-                    udata->sva_pal_handle = NULL;
-                    return;
-                }
-                rc = pal_stream_start(udata->sva_pal_handle);
-                if (rc == 0) {
-                    sva_set_state(udata, SVA_STATE_ACTIVE);
-                    pw_log_warn("SVA: Recognition STARTED");
-                }
-            }
+            int rc = sva_start_recognition(udata);
+            if (rc != 0)
+                pw_log_error("SVA: recognition start failed rc=%d", rc);
         }
         return;
     }
@@ -1871,20 +1599,12 @@ static void doa_timer_set(struct pw_userdata *udata, bool enable);
 
 static void pw_pal_userdata_destroy(struct pw_userdata *udata)
 {
+    udata->destroying = true;
     close_pal_stream(udata);
     if (udata->sva_cfg.model_data) {
         free(udata->sva_cfg.model_data);
         udata->sva_cfg.model_data = NULL;
     }
-    if (udata->sva_metadata) {
-        pw_impl_metadata_destroy(udata->sva_metadata);
-        udata->sva_metadata = NULL;
-    }
-    if (udata->impl_node) {
-        pw_impl_node_destroy(udata->impl_node);
-        udata->impl_node = NULL;
-    }
-    
     if (udata->stream)
         pw_stream_destroy(udata->stream);
     if (udata->pal_device) {
@@ -1912,7 +1632,7 @@ static void pw_pal_userdata_destroy(struct pw_userdata *udata)
         pw_core_disconnect(udata->core);
     pw_properties_free(udata->stream_props);
     pw_properties_free(udata->props);
-    free(udata);
+    sva_udata_unref(udata);
 }
 
 static void pw_pal_module_destroy(void *data)
@@ -2588,6 +2308,7 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
     udata = calloc(1, sizeof(struct pw_userdata));
     if (udata == NULL)
         return -errno;
+    udata->udata_refcount = 1;
     if (args == NULL)
         args = "";
 
@@ -2779,16 +2500,39 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
         pw_log_info("SVA: VoiceUI node initialized");
         udata->sva_state = SVA_STATE_IDLE;
         /* Parse SVA config from module args */
-        if ((str = pw_properties_get(props, "sva.sound.model.path")) != NULL)
-            snprintf(udata->sva_cfg.model_path, sizeof(udata->sva_cfg.model_path), "%s", str);
-        if ((str = pw_properties_get(props, "sva.confidence.level")) != NULL)
-            udata->sva_cfg.confidence_level = atoi(str);
-        else
+        if ((str = pw_properties_get(props, "sva.sound.model.path")) != NULL) {
+            int n = snprintf(udata->sva_cfg.model_path, sizeof(udata->sva_cfg.model_path), "%s", str);
+            if (n < 0 || (size_t)n >= sizeof(udata->sva_cfg.model_path)) {
+                pw_log_error("SVA: sva.sound.model.path too long (max=%zu)",
+                             sizeof(udata->sva_cfg.model_path) - 1);
+                res = -ENAMETOOLONG;
+                goto error;
+            }
+        }
+        if ((str = pw_properties_get(props, "sva.confidence.level")) != NULL) {
+            char *end;
+            long v = strtol(str, &end, 10);
+            if (*str && *end == '\0' && v >= 0 && v <= 100) {
+                udata->sva_cfg.confidence_level = (uint32_t)v;
+            } else {
+                pw_log_error("SVA: invalid sva.confidence.level '%s', using default", str);
+                udata->sva_cfg.confidence_level = SVA_PDK_CONFIDENCE_LEVEL_DEFAULT;
+            }
+        } else {
             udata->sva_cfg.confidence_level = SVA_PDK_CONFIDENCE_LEVEL_DEFAULT;
-        if ((str = pw_properties_get(props, "sva.lab.duration")) != NULL)
-            udata->sva_cfg.lab_duration = atoi(str);
-        else
+        }
+        if ((str = pw_properties_get(props, "sva.lab.duration")) != NULL) {
+            char *end;
+            long v = strtol(str, &end, 10);
+            if (*str && *end == '\0' && v > 0 && (uint32_t)v <= SVA_LAB_DURATION_MAX_MS) {
+                udata->sva_cfg.lab_duration = (uint32_t)v;
+            } else {
+                pw_log_error("SVA: invalid sva.lab.duration '%s', using default", str);
+                udata->sva_cfg.lab_duration = SVA_LAB_DURATION;
+            }
+        } else {
             udata->sva_cfg.lab_duration = SVA_LAB_DURATION;
+        }
         if ((str = pw_properties_get(props, "sva.lab.enabled")) != NULL)
             udata->sva_cfg.lab_enabled = spa_streq(str, "true");
         else
@@ -2797,25 +2541,20 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
             snprintf(udata->sva_cfg.mode, sizeof(udata->sva_cfg.mode), "%s", str);
         else
             snprintf(udata->sva_cfg.mode, sizeof(udata->sva_cfg.mode), "NLPI");
-        if ((str = pw_properties_get(props, "sva.sample.rate")) != NULL)
-            udata->sva_cfg.sample_rate = atoi(str);
-        else
-            udata->sva_cfg.sample_rate = SVA_SAMPLE_RATE;
-        if ((str = pw_properties_get(props, "sva.channels")) != NULL)
-            udata->sva_cfg.channels = atoi(str);
-        else
-            udata->sva_cfg.channels = 1;
-        if ((str = pw_properties_get(props, "sva.bit.width")) != NULL)
-            udata->sva_cfg.bit_width = atoi(str);
-        else
-            udata->sva_cfg.bit_width = SVA_BIT_WIDTH;
+        udata->sva_cfg.sample_rate = SVA_SAMPLE_RATE;
+        udata->sva_cfg.channels = SVA_CHANNELS;
+        udata->sva_cfg.bit_width = SVA_BIT_WIDTH;
         pw_log_info("SVA config: model=%s confidence=%u mode=%s sr=%u ch=%u",
                     udata->sva_cfg.model_path,
                     udata->sva_cfg.confidence_level,
                     udata->sva_cfg.mode,
                     udata->sva_cfg.sample_rate,
                     udata->sva_cfg.channels);
-        /* Create pw_stream for SVA (same as other source nodes) */
+        /* Create pw_stream for SVA with PAL's fixed capture format. */
+        udata->info.format = SPA_AUDIO_FORMAT_S16_LE;
+        udata->info.rate = SVA_SAMPLE_RATE;
+        udata->info.channels = SVA_CHANNELS;
+        udata->info.position[0] = SPA_AUDIO_CHANNEL_MONO;
         pw_pal_fill_stream_info(udata);
         if ((res = pw_pal_create_stream(udata)) < 0)
             goto error;
@@ -2823,32 +2562,9 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
                                     &pw_pal_events_module, udata);
         /* Auto-load model if path provided in module args */
         if (udata->sva_state == SVA_STATE_IDLE && udata->sva_cfg.model_path[0] != '\0') {
-            int rc = sva_load_sound_model(udata);
-            if (rc != 0) {
-                pw_log_error("SVA: Model load failed rc=%d, waiting for pw-voiceui", rc);
-                return 0;  /* module alive, stream registered, retry via param_changed */
-            }
-            sva_set_state(udata, SVA_STATE_LOADED);
-            pw_log_warn("SVA: Sound model LOADED to ADSP successfully");
-            rc = sva_set_recognition_config(udata);
-            if (rc != 0) {
-                pw_log_error("SVA: RECOGNITION_CONFIG FAILED rc=%d", rc);
-                pal_stream_close(udata->sva_pal_handle);
-                udata->sva_pal_handle = NULL;
-                return 0;
-            }
-            
-            /* ──── END Recognition Config ──── */
-            /* Start recognition */
-            rc = pal_stream_start(udata->sva_pal_handle);
-            if (rc != 0) {
-                pw_log_error("SVA: pal_stream_start FAILED rc=%d", rc);
-                pal_stream_close(udata->sva_pal_handle);
-                udata->sva_pal_handle = NULL;
-                return 0;
-            }
-            sva_set_state(udata, SVA_STATE_ACTIVE);
-            pw_log_warn("SVA: Recognition STARTED — listening for keyword");
+            int rc = sva_start_recognition(udata);
+            if (rc != 0)
+                pw_log_error("SVA: auto recognition start failed rc=%d", rc);
         } else {
             pw_log_warn("SVA: No model path — waiting for runtime trigger via pw-voiceui");
         }
