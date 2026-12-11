@@ -23,7 +23,7 @@ PKG_CHECK_MODULES([AGM], [agm])
 AC_SUBST([AGM_CFLAGS])
 AC_SUBST([AGM_LIBS])
 
-PKG_CHECK_MODULES([PIPEWIRE], [libpipewire-0.3])
+PKG_CHECK_MODULES([PIPEWIRE], [libpipewire-0.3 >= 1.1.0])
 AC_SUBST([PIPEWIRE_CFLAGS])
 
 save_CPPFLAGS="$CPPFLAGS"
@@ -33,8 +33,14 @@ AC_CHECK_MEMBER([struct spa_audio_info_aac.audio_object_type],
     [AAC_OBJECT_TYPE_CFLAGS="-DHAVE_SPA_AUDIO_INFO_AAC_AUDIO_OBJECT_TYPE=1"],
     [],
     [[#include <spa/param/audio/aac.h>]])
+AAC_CORE_RATE_CFLAGS=""
+AC_CHECK_MEMBER([struct spa_audio_info_aac.core_rate],
+    [AAC_CORE_RATE_CFLAGS="-DHAVE_SPA_AUDIO_INFO_AAC_CORE_RATE=1"],
+    [],
+    [[#include <spa/param/audio/aac.h>]])
 CPPFLAGS="$save_CPPFLAGS"
 AC_SUBST([AAC_OBJECT_TYPE_CFLAGS])
+AC_SUBST([AAC_CORE_RATE_CFLAGS])
 
 PKG_CHECK_MODULES([PALHEADERS], [pal-headers])
 AC_SUBST([PALHEADERS_CFLAGS])
