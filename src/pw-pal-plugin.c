@@ -158,6 +158,11 @@ struct pw_userdata {
     size_t sink_buf_count;
     bool pal_ready;
     bool pal_wait_logged;
+    struct pw_buffer *pending_buffer;
+    uint32_t pending_offset;
+    bool offload_running;
+    int offload_error;
+    struct spa_source *offload_error_event;
 
     struct spa_source *jack_src;
     int jack_fd;
@@ -285,20 +290,24 @@ static void pw_pal_update_offload_codec_from_format(struct pw_userdata *udata,
         return;
 
     if (format->media_subtype == SPA_MEDIA_SUBTYPE_aac) {
+        uint32_t decoder_rate = format->info.aac.rate;
+#ifdef HAVE_SPA_AUDIO_INFO_AAC_CORE_RATE
+        if (format->info.aac.core_rate != 0)
+            decoder_rate = format->info.aac.core_rate;
+#endif
         if (format->info.aac.stream_format == SPA_AUDIO_AAC_STREAM_FORMAT_RAW) {
 #ifdef HAVE_SPA_AUDIO_INFO_AAC_AUDIO_OBJECT_TYPE
             udata->codec_aac_audio_object_type = format->info.aac.audio_object_type;
 #endif
             pw_pal_apply_offload_codec(udata, "aac", PAL_AUDIO_FMT_AAC,
-                    SPA_MEDIA_SUBTYPE_aac, format->info.aac.rate,
+                    SPA_MEDIA_SUBTYPE_aac, decoder_rate,
                     format->info.aac.channels, format->info.aac.bitrate);
         } else if (format->info.aac.stream_format == SPA_AUDIO_AAC_STREAM_FORMAT_MP4ADTS) {
 #ifdef HAVE_SPA_AUDIO_INFO_AAC_AUDIO_OBJECT_TYPE
-            if (format->info.aac.audio_object_type != 0)
-                udata->codec_aac_audio_object_type = format->info.aac.audio_object_type;
+            udata->codec_aac_audio_object_type = format->info.aac.audio_object_type;
 #endif
             pw_pal_apply_offload_codec(udata, "aac_adts", PAL_AUDIO_FMT_AAC_ADTS,
-                    SPA_MEDIA_SUBTYPE_aac, format->info.aac.rate,
+                    SPA_MEDIA_SUBTYPE_aac, decoder_rate,
                     format->info.aac.channels, format->info.aac.bitrate);
         }
     } else if (format->media_subtype == SPA_MEDIA_SUBTYPE_mp3) {
@@ -442,6 +451,7 @@ static void pw_pal_destroy_stream(void *d)
 
     spa_hook_remove(&udata->stream_listener);
     udata->stream = NULL;
+    udata->stream_props = NULL;
 }
 
 static int32_t pa_pal_out_cb(pal_stream_handle_t *stream_handle,
@@ -1269,6 +1279,46 @@ static int sva_create_impl_node(struct pw_userdata *udata)
     return 0;
 }
 
+static int release_pending_buffer(struct spa_loop *loop, bool async, uint32_t seq,
+        const void *data, size_t size, void *user_data)
+{
+    struct pw_userdata *udata = user_data;
+    udata->offload_running = false;
+    __atomic_store_n(&udata->offload_error, 0, __ATOMIC_RELEASE);
+    if (udata->pending_buffer != NULL) {
+        pw_stream_queue_buffer(udata->stream, udata->pending_buffer);
+        udata->pending_buffer = NULL;
+        udata->pending_offset = 0;
+    }
+    return 0;
+}
+
+static int start_offload_processing(struct spa_loop *loop, bool async, uint32_t seq,
+        const void *data, size_t size, void *user_data)
+{
+    struct pw_userdata *udata = user_data;
+    udata->offload_running = true;
+    return 0;
+}
+
+static void on_offload_error(void *data, uint64_t count)
+{
+    struct pw_userdata *udata = data;
+    int error = __atomic_exchange_n(&udata->offload_error, 0, __ATOMIC_ACQ_REL);
+
+    if (error < 0 && udata->stream != NULL)
+        pw_stream_set_error(udata->stream, error, "compressed playback failed: %s",
+                spa_strerror(error));
+}
+
+static void report_offload_error(struct pw_userdata *udata, int error)
+{
+    udata->offload_running = false;
+    __atomic_store_n(&udata->offload_error, error, __ATOMIC_RELEASE);
+    pw_loop_signal_event(pw_context_get_main_loop(udata->context),
+            udata->offload_error_event);
+}
+
 static int close_pal_stream(struct pw_userdata *udata)
 {
     int rc = -1;
@@ -1289,13 +1339,21 @@ static int close_pal_stream(struct pw_userdata *udata)
         return 0;
     }
 
+    if (udata->is_offload && udata->stream != NULL) {
+        struct pw_loop *data_loop = pw_stream_get_data_loop(udata->stream);
+        if (data_loop != NULL)
+            pw_loop_invoke(data_loop, release_pending_buffer,
+                    0, NULL, 0, true, udata);
+        udata->stream_ready = false;
+    }
+
     if (udata->stream_handle) {
         pw_log_debug("closing PAL stream handle=%p offload=%d",
                 udata->stream_handle, udata->is_offload);
         udata->pal_ready = false;
         udata->pal_wait_logged = false;
 
-        if (udata->isplayback && !udata->stream_ready) {
+        if (udata->isplayback && !udata->is_offload && !udata->stream_ready) {
             /* starter thread still running inside pal_stream_start.
              * Signal it to skip volume and exit quickly, then
              * pal_stream_stop below will unblock it. */
@@ -1363,12 +1421,22 @@ static void pw_pal_stream_start(struct pw_userdata *udata)
         pw_log_error("pal_stream_set_buffer_size failed\n");
         goto cleanup;
     }
-    if (!udata->isplayback) {
-        /* capture: start synchronously then launch reader thread */
+    if (!udata->isplayback || udata->is_offload) {
         rc = pal_stream_start(udata->stream_handle);
         if (rc) {
             pw_log_error("pal_stream_start failed, error %d\n", rc);
             goto cleanup;
+        }
+        if (udata->is_offload) {
+            rc = pw_pal_set_aac_decoder_config(udata);
+            if (rc < 0)
+                goto cleanup;
+            pw_pal_set_volume(udata, 1.0);
+            udata->stream_ready = true;
+            rc = pw_loop_invoke(pw_stream_get_data_loop(udata->stream),
+                    start_offload_processing, 0, NULL, 0, true, udata);
+            if (rc < 0)
+                goto cleanup;
         }
     } else {
         /* playback: start asynchronously so RT thread is never blocked.
@@ -1441,6 +1509,8 @@ static void pw_pal_change_stream_state(void *d, enum pw_stream_state old,
     case PW_STREAM_STATE_STREAMING:
         if (!udata->is_sva) {
             pw_pal_stream_start(udata);
+            if (udata->is_offload && !udata->stream_ready)
+                pw_stream_set_error(udata->stream, -EIO, "compressed stream startup failed");
         }
         break;
     default:
@@ -1458,18 +1528,65 @@ static void pw_pal_process_stream(void *d)
     struct pal_buffer pal_buf;
     int rc = 0;
 
-    if ((buf = pw_stream_dequeue_buffer(udata->stream)) == NULL) {
+    buf = udata->pending_buffer;
+    if (buf == NULL)
+        buf = pw_stream_dequeue_buffer(udata->stream);
+    if (buf == NULL) {
         pw_log_error("out of buffers: %m");
         return;
     }
 
+    if (udata->is_offload && (buf->buffer == NULL ||
+            buf->buffer->n_datas != 1 || buf->buffer->datas == NULL ||
+            buf->buffer->datas[0].chunk == NULL)) {
+        pw_stream_queue_buffer(udata->stream, buf);
+        udata->pending_buffer = NULL;
+        udata->pending_offset = 0;
+        report_offload_error(udata, -EINVAL);
+        return;
+    }
     bd = &buf->buffer->datas[0];
     memset(&pal_buf, 0, sizeof(struct pal_buffer));
     if (udata->isplayback) {
         offs = SPA_MIN(bd->chunk->offset, bd->maxsize);
         size = SPA_MIN(bd->chunk->size, bd->maxsize - offs);
-        data = SPA_PTROFF(bd->data, offs, void);
+        data = bd->data == NULL ? NULL : SPA_PTROFF(bd->data, offs, void);
 
+        if (udata->is_offload) {
+            if (bd->data == NULL || bd->chunk->offset > bd->maxsize ||
+                    bd->chunk->size > bd->maxsize - offs ||
+                    udata->pending_offset > size) {
+                pw_stream_queue_buffer(udata->stream, buf);
+                udata->pending_buffer = NULL;
+                udata->pending_offset = 0;
+                report_offload_error(udata, -EINVAL);
+                return;
+            }
+            udata->pending_buffer = buf;
+            if (!udata->offload_running)
+                return;
+            pal_buf.buffer = (uint8_t *)data + udata->pending_offset;
+            pal_buf.size = size - udata->pending_offset;
+            if (pal_buf.size > 0) {
+                ssize_t written = pal_stream_write(udata->stream_handle, &pal_buf);
+                if (written == -EAGAIN || written == -EINTR || written == 0)
+                    return;
+                if (written < 0 || (size_t)written > pal_buf.size) {
+                    pw_stream_queue_buffer(udata->stream, buf);
+                    udata->pending_buffer = NULL;
+                    udata->pending_offset = 0;
+                    report_offload_error(udata, written < 0 ? written : -EIO);
+                    return;
+                }
+                udata->pending_offset += written;
+                if (udata->pending_offset < size)
+                    return;
+            }
+            pw_stream_queue_buffer(udata->stream, buf);
+            udata->pending_buffer = NULL;
+            udata->pending_offset = 0;
+            return;
+        }
 
         /* wait until pal_stream_start has returned in the starter thread */
         if (!udata->stream_ready) {
@@ -1665,6 +1782,7 @@ static void pw_pal_change_stream_param(void *data, uint32_t id, const struct spa
     {
         if (udata->stream_handle != NULL)
             close_pal_stream(udata);
+        spa_zero(udata->format);
         if (spa_format_parse(param, &udata->format.media_type, &udata->format.media_subtype) < 0)
             return;
         if (udata->format.media_type == SPA_MEDIA_TYPE_audio &&
@@ -1685,19 +1803,29 @@ static void pw_pal_change_stream_param(void *data, uint32_t id, const struct spa
     }
 }
 
+static void pw_pal_remove_buffer(void *data, struct pw_buffer *buffer)
+{
+    struct pw_userdata *udata = data;
+    if (udata->pending_buffer == buffer) {
+        udata->pending_buffer = NULL;
+        udata->pending_offset = 0;
+    }
+}
+
 static const struct pw_stream_events pw_pal_stream_events = {
     PW_VERSION_STREAM_EVENTS,
     .destroy = pw_pal_destroy_stream,
     .state_changed = pw_pal_change_stream_state,
     .process = pw_pal_process_stream,
+    .remove_buffer = pw_pal_remove_buffer,
     .param_changed = pw_pal_change_stream_param
 };
 
-static const struct spa_pod *pw_pal_build_aac_format(
+static const struct spa_pod *pw_pal_build_compressed_format(
         struct spa_pod_builder *builder, uint32_t id,
+        uint32_t subtype,
         enum spa_audio_aac_stream_format stream_format,
-        uint32_t preferred_rate, uint32_t preferred_channels,
-        uint32_t bitrate)
+        uint32_t preferred_rate, uint32_t preferred_channels)
 {
     static const uint32_t sample_rates[] = {
         96000, 88200, 64000, 48000, 44100, 32000,
@@ -1711,7 +1839,9 @@ static const struct spa_pod *pw_pal_build_aac_format(
     uint32_t index;
 
     for (index = 0; index < SPA_N_ELEMENTS(sample_rates); index++) {
-        if (sample_rates[index] == preferred_rate) {
+        if (sample_rates[index] == preferred_rate &&
+                (subtype != SPA_MEDIA_SUBTYPE_mp3 ||
+                 (preferred_rate <= 48000 && preferred_rate >= 8000))) {
             default_rate = preferred_rate;
             break;
         }
@@ -1723,7 +1853,7 @@ static const struct spa_pod *pw_pal_build_aac_format(
             SPA_TYPE_OBJECT_Format, id);
     spa_pod_builder_add(builder,
             SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_audio),
-            SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_aac),
+            SPA_FORMAT_mediaSubtype, SPA_POD_Id(subtype),
             SPA_FORMAT_AUDIO_format, SPA_POD_Id(SPA_AUDIO_FORMAT_ENCODED),
             0);
 
@@ -1731,8 +1861,12 @@ static const struct spa_pod *pw_pal_build_aac_format(
     spa_pod_builder_push_choice(builder, &frames[1], SPA_CHOICE_None, 0);
     choice = (struct spa_pod_choice *)spa_pod_builder_frame(builder, &frames[1]);
     spa_pod_builder_int(builder, default_rate);
-    for (index = 0; index < SPA_N_ELEMENTS(sample_rates); index++)
+    for (index = 0; index < SPA_N_ELEMENTS(sample_rates); index++) {
+        if (subtype == SPA_MEDIA_SUBTYPE_mp3 &&
+                (sample_rates[index] > 48000 || sample_rates[index] < 8000))
+            continue;
         spa_pod_builder_int(builder, sample_rates[index]);
+    }
     choice->body.type = SPA_CHOICE_Enum;
     spa_pod_builder_pop(builder, &frames[1]);
 
@@ -1745,8 +1879,8 @@ static const struct spa_pod *pw_pal_build_aac_format(
     choice->body.type = SPA_CHOICE_Enum;
     spa_pod_builder_pop(builder, &frames[1]);
 
-    spa_pod_builder_add(builder,
-            SPA_FORMAT_AUDIO_bitrate, SPA_POD_Int(bitrate),
+    if (subtype == SPA_MEDIA_SUBTYPE_aac)
+        spa_pod_builder_add(builder,
             SPA_FORMAT_AUDIO_AAC_streamFormat, SPA_POD_Id(stream_format),
             0);
     return spa_pod_builder_pop(builder, &frames[0]);
@@ -1760,6 +1894,12 @@ static int pw_pal_create_stream(struct pw_userdata *udata)
     uint8_t buffer[4096];
     struct spa_pod_builder b;
     spa_pod_builder_init(&b, buffer, sizeof(buffer));
+    if (udata->is_offload) {
+        udata->offload_error_event = pw_loop_add_event(
+                pw_context_get_main_loop(udata->context), on_offload_error, udata);
+        if (udata->offload_error_event == NULL)
+            return -errno;
+    }
     if (udata->isplayback) {
         udata->stream = pw_stream_new(udata->core, "example sink", udata->stream_props);
         if (udata->is_offload) {
@@ -1787,38 +1927,28 @@ static int pw_pal_create_stream(struct pw_userdata *udata)
                         SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(udata->frame_size));
     }
 
-    if (udata->stream == NULL)
+    if (udata->stream == NULL) {
+        udata->stream_props = NULL;
         return -errno;
+    }
 
     pw_stream_add_listener(udata->stream,
             &udata->stream_listener,
             &pw_pal_stream_events, udata);
 
     if (udata->is_offload) {
-        struct spa_audio_info codec_info;
-
-        spa_zero(codec_info);
-        codec_info.media_type = SPA_MEDIA_TYPE_audio;
-        codec_info.media_subtype = SPA_MEDIA_SUBTYPE_mp3;
-        codec_info.info.mp3.rate = udata->codec_sample_rate;
-        codec_info.info.mp3.channels = udata->codec_channels;
-        codec_info.info.mp3.channel_mode =
-            udata->codec_channels == 1 ?
-            SPA_AUDIO_MP3_CHANNEL_MODE_MONO :
-            SPA_AUDIO_MP3_CHANNEL_MODE_STEREO;
-
-        params[n_params++] = spa_format_audio_build(&b,
-                        SPA_PARAM_EnumFormat, &codec_info);
-        params[n_params++] = pw_pal_build_aac_format(&b,
-                        SPA_PARAM_EnumFormat,
+        params[n_params++] = pw_pal_build_compressed_format(&b,
+                        SPA_PARAM_EnumFormat, SPA_MEDIA_SUBTYPE_mp3,
+                        SPA_AUDIO_AAC_STREAM_FORMAT_UNKNOWN,
+                        udata->codec_sample_rate, udata->codec_channels);
+        params[n_params++] = pw_pal_build_compressed_format(&b,
+                        SPA_PARAM_EnumFormat, SPA_MEDIA_SUBTYPE_aac,
                         SPA_AUDIO_AAC_STREAM_FORMAT_MP4ADTS,
-                        udata->codec_sample_rate, udata->codec_channels,
-                        udata->codec_bit_rate);
-        params[n_params++] = pw_pal_build_aac_format(&b,
-                        SPA_PARAM_EnumFormat,
+                        udata->codec_sample_rate, udata->codec_channels);
+        params[n_params++] = pw_pal_build_compressed_format(&b,
+                        SPA_PARAM_EnumFormat, SPA_MEDIA_SUBTYPE_aac,
                         SPA_AUDIO_AAC_STREAM_FORMAT_RAW,
-                        udata->codec_sample_rate, udata->codec_channels,
-                        udata->codec_bit_rate);
+                        udata->codec_sample_rate, udata->codec_channels);
     } else {
         params[n_params++] = spa_format_audio_raw_build(&b,
                         SPA_PARAM_EnumFormat, &udata->info);
@@ -1833,10 +1963,7 @@ static int pw_pal_create_stream(struct pw_userdata *udata)
               PW_STREAM_FLAG_RT_PROCESS,
               params, n_params);
 
-    if (udata->is_offload)
-        pw_stream_set_active(udata->stream, true);
-
-   return 0;
+    return res;
 }
 
 static void pw_pal_core_error(void *data, uint32_t id, int seq, int res, const char *message)
@@ -1872,6 +1999,9 @@ static void doa_timer_set(struct pw_userdata *udata, bool enable);
 static void pw_pal_userdata_destroy(struct pw_userdata *udata)
 {
     close_pal_stream(udata);
+    if (udata->offload_error_event != NULL)
+        pw_loop_destroy_source(pw_context_get_main_loop(udata->context),
+                udata->offload_error_event);
     if (udata->sva_cfg.model_data) {
         free(udata->sva_cfg.model_data);
         udata->sva_cfg.model_data = NULL;
@@ -2756,7 +2886,7 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
                 udata->codec_sample_rate, udata->codec_channels,
                 udata->codec_aac_audio_object_type);
         udata->stream_type = PAL_STREAM_COMPRESSED;
-        udata->frame_size = 16;
+        udata->frame_size = 1;
         pw_properties_set(udata->stream_props, PW_KEY_MEDIA_CLASS, "Audio/Sink");
         pw_properties_set(udata->stream_props, PW_KEY_AUDIO_FORMAT, "encoded");
         pw_properties_set(udata->stream_props, "audio.coding.format", cs?cs:"mp3");
