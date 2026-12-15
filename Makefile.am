@@ -25,3 +25,6 @@ install-data-hook:
 	$(INSTALL_DATA) $(srcdir)/configs/60-disable-alsa.conf $(DESTDIR)/usr/share/wireplumber/wireplumber.conf.d/
 	$(INSTALL_DATA) $(srcdir)/configs/90-device-detection.conf  $(DESTDIR)/usr/share/wireplumber/wireplumber.conf.d/
 	$(INSTALL_DATA) $(srcdir)/configs/90-device-detection.lua  $(DESTDIR)/usr/share/wireplumber/scripts/
+
+rubikpi3dir = $(datadir)/audioreach-pipewire-plugin/rubikpi3
+dist_rubikpi3_DATA = configs/rubikpi3/pw-pal-plugin.conf
