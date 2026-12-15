@@ -28,3 +28,16 @@ install-data-hook:
 
 rubikpi3dir = $(datadir)/audioreach-pipewire-plugin/rubikpi3
 dist_rubikpi3_DATA = configs/rubikpi3/pw-pal-plugin.conf
+
+if SYSTEMD_GENERATOR
+systemdsystemgenerator_SCRIPTS = rubikpi3-audio-generator
+dist_rubikpi3_DATA += configs/rubikpi3/disabled.conf
+CLEANFILES = $(systemdsystemgenerator_SCRIPTS)
+
+rubikpi3-audio-generator: $(srcdir)/configs/rubikpi3/rubikpi3-audio-generator.in Makefile
+	$(AM_V_GEN)sed 's|@rubikpi3dir@|$(rubikpi3dir)|g' $< > $@.tmp
+	chmod +x $@.tmp
+	mv $@.tmp $@
+endif
+
+EXTRA_DIST += configs/rubikpi3/rubikpi3-audio-generator.in

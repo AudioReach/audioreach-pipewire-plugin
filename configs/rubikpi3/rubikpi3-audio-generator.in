@@ -1,0 +1,25 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+set -eu
+
+compatible=/proc/device-tree/compatible
+[ -r "$compatible" ] || exit 0
+tr '\000' '\n' < "$compatible" | grep -Fxq 'thundercomm,rubikpi3' || exit 0
+
+# Override only the system services on this board. Keep the vendor
+# configuration available to other boards booting the same rootfs.
+bind_config() {
+    dir="$1.service.d"
+    mkdir -p "$dir"
+    printf '[Service]\nBindReadOnlyPaths=%s:%s\n' "$2" "$3" > "$dir/50-rubikpi3.conf"
+}
+
+profile="@rubikpi3dir@"
+bind_config "$1/pipewire" "$profile/pw-pal-plugin.conf" \
+    "/usr/share/pipewire/pipewire.conf.d/pw-pal-plugin.conf"
+
+# The offload sink and jack policy require speaker nodes absent on RUBIK Pi 3.
+bind_config "$1/pipewire-pulse" "$profile/disabled.conf" \
+    "/usr/share/pipewire/pipewire-pulse.conf.d/pal-compress-offload-sink.conf"
+bind_config "$1/wireplumber" "$profile/disabled.conf" \
+    "/usr/share/wireplumber/wireplumber.conf.d/90-device-detection.conf"

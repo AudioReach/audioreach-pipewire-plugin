@@ -19,6 +19,16 @@ AC_PROG_LN_S
 AC_PROG_MAKE_SET
 PKG_PROG_PKG_CONFIG
 
+AC_ARG_WITH([systemdsystemgeneratordir],
+    [AS_HELP_STRING([--with-systemdsystemgeneratordir=DIR],
+        [install the optional audio profile generator for system services])],
+    [systemdsystemgeneratordir=$withval], [systemdsystemgeneratordir=no])
+AS_CASE([$systemdsystemgeneratordir],
+    [no|/*], [],
+    [AC_MSG_ERROR([--with-systemdsystemgeneratordir requires an absolute path])])
+AC_SUBST([systemdsystemgeneratordir])
+AM_CONDITIONAL([SYSTEMD_GENERATOR], [test "x$systemdsystemgeneratordir" != xno])
+
 PKG_CHECK_MODULES([AGM], [agm])
 AC_SUBST([AGM_CFLAGS])
 AC_SUBST([AGM_LIBS])
