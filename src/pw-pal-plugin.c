@@ -175,7 +175,7 @@ struct pw_userdata {
     uint32_t active_no_of_devices;
 
     /*
-     * Volume of a playback node.  Whatever sets it (a Props write on the node,
+     * Volume of a sink or source node.  Whatever sets it (a Props write on the node,
      * or the volume of a Route of the card) is kept here, under stream_lock,
      * for as long as the node lives.  It is sent to PAL when the stream
      * has started and again whenever it changes while the stream runs.  Until
@@ -206,6 +206,7 @@ struct pw_userdata {
     bool pal_wait_logged;
 
     struct spa_source *jack_src;
+    struct spa_source *vol_event;   /* publishes the volume Props on the main loop */
     int jack_fd;
     char jack_name[MAX_NAME_LENGTH];
 
@@ -396,7 +397,7 @@ static int pw_pal_set_aac_decoder_config(struct pw_userdata *udata)
 
 static void sva_set_state(struct pw_userdata *udata, enum sva_state next_state);
 static void sva_emit_props_changed(struct pw_userdata *udata);
-static int pw_pal_apply_volume_locked(struct pw_userdata *udata);
+static int pw_pal_apply_volume_locked(struct pw_userdata *udata, bool at_start);
 static void *pw_pal_reader_thread(void *arg)
 {
     struct pw_userdata *udata = arg;
@@ -569,8 +570,11 @@ static void *pw_pal_starter_thread(void *arg)
         pw_log_info("starter thread: the stream was closed while it was starting");
         goto out;
     }
-    /* the volume that was set while the node was idle or the stream was starting */
-    pw_pal_apply_volume_locked(udata);
+    /*
+     * A volume that differs from PAL's default (1.0) and was saved while the
+     * node was idle or the stream was starting.  No volume is sent otherwise.
+     */
+    pw_pal_apply_volume_locked(udata, true);
     pw_log_debug("starter thread: PAL stream started and configured");
     if (udata->switch_pending) {
         udata->switch_pending = false;
@@ -645,11 +649,19 @@ static float pw_pal_node_gain(const struct pw_userdata *udata)
 /*
  * Send the volume of the node to the PAL stream.  The caller holds
  * stream_lock and the stream has been started: either this is the starter
- * thread, which has just returned from pal_stream_start(), or stream_ready is
- * set.  Does nothing when no volume has been set, so PAL keeps the volume
- * it has.
+ * thread of a sink or the start of a source, which has just returned from
+ * pal_stream_start() (at_start), or stream_ready is set (a volume that was
+ * set while the stream runs).
+ *
+ * Does nothing when no volume has been set, so PAL keeps the volume it has.
+ * A new PAL stream already runs at full volume, so at_start also does nothing
+ * when the saved gain is 1.0 and the node is not muted: the plugin never sends
+ * a volume of its own after pal_stream_start().  Only a volume that differs
+ * from that, saved while the node was idle, is sent at the start of the stream.
+ * A volume that is set while the stream runs is always sent, also 1.0, because
+ * the stream may be at a lower volume.
  */
-static int pw_pal_apply_volume_locked(struct pw_userdata *udata)
+static int pw_pal_apply_volume_locked(struct pw_userdata *udata, bool at_start)
 {
     struct pal_volume_data *volume;
     const struct pal_channel_info *ch;
@@ -657,11 +669,15 @@ static int pw_pal_apply_volume_locked(struct pw_userdata *udata)
     float gain;
     int rc;
 
-    if (!udata->vol_set || !udata->isplayback || udata->is_sva ||
+    if (!udata->vol_set || udata->is_sva ||
         udata->stream_handle == NULL || udata->stream_attributes == NULL)
         return 0;
 
-    ch = &udata->stream_attributes->out_media_config.ch_info;
+    if (at_start && pw_pal_node_gain(udata) >= 1.0f)
+        return 0;
+
+    ch = udata->isplayback ? &udata->stream_attributes->out_media_config.ch_info :
+                             &udata->stream_attributes->in_media_config.ch_info;
     no_vol_pair = SPA_MIN((uint32_t)ch->channels, (uint32_t)SPA_N_ELEMENTS(ch->ch_map));
     if (no_vol_pair == 0)
         return 0;
@@ -731,23 +747,127 @@ static bool pw_pal_volume_store_locked(struct pw_userdata *udata, const struct s
 }
 
 /*
- * A volume was set on a playback node: keep it for the next stream and, when
- * a stream is running, hand it to PAL for that stream.  Returns 0 or the PAL
- * error of a stream that is running.  Capture nodes and Voice UI nodes have
- * no PAL volume and keep PipeWire's own.
+ * Publish the volume of a sink or source node as the Props of its pw_stream, so that
+ * the graph can read it back.  A node that is not told about a volume has
+ * nothing to read: WirePlumber's node.features.audio.no-dsp = true leaves no
+ * audioconvert in front of the node, whose Props would otherwise hold the
+ * volume, and then wpctl reads 0.00 and wpctl set-volume writes nothing.  With
+ * these Props the node answers like any other volume node: wpctl, pactl and
+ * pw-cli read what was set, and what they write comes back to
+ * pw_pal_volume_set() through the param_changed event of the stream.
+ *
+ * Whatever is saved in the vol_* fields is published, and a node that has no
+ * volume yet publishes full volume, not muted, with one value per channel
+ * (the channels of the negotiated format, else the default of the node).  Must
+ * be called on the main loop, as pw_stream_update_params() requires, and not
+ * with stream_lock held.
+ *
+ * It is not called from the param_changed event that delivers a Props write:
+ * the adapter in front of the node is still handing that write on to its
+ * audioconvert, and publishing from inside it was seen to leave the convert
+ * node at its old volume for the first write while a stream runs (wpctl then
+ * read the old volume until the next write).  pw_pal_volume_props_request()
+ * leaves the publishing to the next turn of the main loop instead, which also
+ * makes a burst of writes publish once.
+ */
+static void pw_pal_volume_props_publish(struct pw_userdata *udata)
+{
+    uint8_t buf[512];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+    struct spa_pod_frame f;
+    const struct spa_pod *pod;
+    float vols[SPA_AUDIO_MAX_CHANNELS], master;
+    uint32_t n, i;
+    bool mute;
+
+    if (udata->is_sva || udata->stream == NULL)
+        return;
+
+    pthread_mutex_lock(&udata->stream_lock);
+    master = udata->vol_master;
+    mute = udata->vol_mute;
+    n = SPA_MIN(udata->vol_n_ch, (uint32_t)SPA_N_ELEMENTS(vols));
+    memcpy(vols, udata->vol_ch, n * sizeof(vols[0]));
+    pthread_mutex_unlock(&udata->stream_lock);
+
+    if (n == 0) {
+        n = udata->format.info.raw.channels ? udata->format.info.raw.channels :
+            udata->info.channels ? udata->info.channels : 2;
+        n = SPA_MIN(n, (uint32_t)SPA_N_ELEMENTS(vols));
+        for (i = 0; i < n; i++)
+            vols[i] = 1.0f;
+    }
+
+    spa_pod_builder_push_object(&b, &f, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
+    spa_pod_builder_prop(&b, SPA_PROP_volume, 0);
+    spa_pod_builder_float(&b, master);
+    spa_pod_builder_prop(&b, SPA_PROP_mute, 0);
+    spa_pod_builder_bool(&b, mute);
+    spa_pod_builder_prop(&b, SPA_PROP_channelVolumes, 0);
+    spa_pod_builder_array(&b, sizeof(float), SPA_TYPE_Float, n, vols);
+    pod = spa_pod_builder_pop(&b, &f);
+    if (pod == NULL || b.state.offset > b.size)
+        return;
+
+    pw_stream_update_params(udata->stream, &pod, 1);
+}
+
+/*
+ * A Voice UI node has no volume, but with no-dsp nothing else answers a Props enumeration,
+ * and WirePlumber's activation of the node (which every later link and default waits for)
+ * fails on it.  Publish a Props whose only property is an empty "params" struct; a Props
+ * object with no property is dropped.  Main loop.
+ */
+static void pw_pal_sva_props_publish(struct pw_userdata *udata)
+{
+    uint8_t buf[128];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+    struct spa_pod_frame f, f2;
+    const struct spa_pod *pod;
+
+    spa_pod_builder_push_object(&b, &f, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
+    spa_pod_builder_prop(&b, SPA_PROP_params, 0);
+    spa_pod_builder_push_struct(&b, &f2);
+    spa_pod_builder_pop(&b, &f2);
+    pod = spa_pod_builder_pop(&b, &f);
+    if (pod != NULL && b.state.offset <= b.size)
+        pw_stream_update_params(udata->stream, &pod, 1);
+}
+
+static void pw_pal_volume_props_event(void *data, uint64_t count)
+{
+    pw_pal_volume_props_publish(data);
+}
+
+/* Publish the volume Props on the next turn of the main loop. */
+static void pw_pal_volume_props_request(struct pw_userdata *udata)
+{
+    if (udata->vol_event != NULL)
+        pw_loop_signal_event(pw_context_get_main_loop(udata->context), udata->vol_event);
+}
+
+/*
+ * A volume was set on a sink or a source node: keep it for the next stream
+ * and, when a stream is running, hand it to PAL for that stream.  Returns 0 or
+ * the PAL error of a stream that is running.  The Voice UI node is left out:
+ * it is a keyword detection stream and PAL has no volume for it.
  */
 static int pw_pal_volume_set(struct pw_userdata *udata, const struct spa_pod *props)
 {
     int rc = 0;
+    bool stored;
 
-    if (!udata->isplayback || udata->is_sva)
+    if (udata->is_sva)
         return 0;
 
     pthread_mutex_lock(&udata->stream_lock);
-    if (pw_pal_volume_store_locked(udata, props) &&
-        udata->stream_handle != NULL && udata->stream_ready)
-        rc = pw_pal_apply_volume_locked(udata);
+    stored = pw_pal_volume_store_locked(udata, props);
+    if (stored && udata->stream_handle != NULL && udata->stream_ready)
+        rc = pw_pal_apply_volume_locked(udata, false);
     pthread_mutex_unlock(&udata->stream_lock);
+
+    if (stored)
+        pw_pal_volume_props_request(udata);
     return rc;
 }
 
@@ -1912,10 +2032,10 @@ static void pw_pal_stream_start(struct pw_userdata *udata)
                 udata->pal_device_id[0], mc->sample_rate, (unsigned)mc->ch_info.channels,
                 mc->bit_width, (unsigned)mc->aud_fmt_id);
     }
-    if (udata->isplayback) {
-        udata->stream_ready   = false;
+    /* a volume set from now on waits for pal_stream_start() to return */
+    udata->stream_ready = false;
+    if (udata->isplayback)
         udata->stop_requested = false;
-    }
     pthread_mutex_unlock(&udata->stream_lock);
 
     rc = pw_pal_set_aac_decoder_config(udata);
@@ -1946,6 +2066,16 @@ static void pw_pal_stream_start(struct pw_userdata *udata)
             pw_log_error("pal_stream_start failed, error %d\n", rc);
             goto cleanup;
         }
+        /*
+         * Same as the starter thread of a playback stream: a volume saved
+         * while the node was idle is sent now, and a volume set from here on
+         * goes straight to PAL.
+         */
+        pthread_mutex_lock(&udata->stream_lock);
+        pw_pal_apply_volume_locked(udata, true);
+        __sync_synchronize();
+        udata->stream_ready = true;
+        pthread_mutex_unlock(&udata->stream_lock);
     } else {
         /* playback: start asynchronously so RT thread is never blocked.
          * process() will send silence until stream_ready becomes true. */
@@ -2462,6 +2592,18 @@ static int pw_pal_create_stream(struct pw_userdata *udata)
               PW_STREAM_FLAG_RT_PROCESS,
               params, n_params);
 
+    /*
+     * pw_stream_connect() replaces all params of the stream, so the volume
+     * Props can only be published after it.
+     */
+    if (res >= 0 && udata->is_sva)
+        pw_pal_sva_props_publish(udata);
+    if (res >= 0 && !udata->is_sva) {
+        udata->vol_event = pw_loop_add_event(pw_context_get_main_loop(udata->context),
+                pw_pal_volume_props_event, udata);
+        pw_pal_volume_props_publish(udata);
+    }
+
     if (udata->is_offload)
         pw_stream_set_active(udata->stream, true);
 
@@ -2516,7 +2658,11 @@ static void pw_pal_userdata_destroy(struct pw_userdata *udata)
         pw_impl_node_destroy(udata->impl_node);
         udata->impl_node = NULL;
     }
-    
+
+    if (udata->vol_event) {
+        pw_loop_destroy_source(pw_context_get_main_loop(udata->context), udata->vol_event);
+        udata->vol_event = NULL;
+    }
     if (udata->stream)
         pw_stream_destroy(udata->stream);
     if (udata->pal_device) {
@@ -3479,6 +3625,11 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
          * it out of the way and lets it go on storing and reporting the
          * volume that was set, which is what clients read back.  Mute is
          * left to it, as muting twice does no harm.
+         *
+         * Capture nodes are not clamped.  PAL's volume is a calibration level
+         * picked for playback graphs, and a capture graph may have nothing
+         * for it, so the software volume of the adapter (default mode) stays
+         * as the fallback and is applied in addition when PAL does apply it.
          */
         if (pw_properties_get(udata->stream_props, "channelmix.min-volume") == NULL)
             pw_properties_set(udata->stream_props, "channelmix.min-volume", "1.0");
