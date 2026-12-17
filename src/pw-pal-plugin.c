@@ -272,6 +272,35 @@ struct pw_userdata {
     /* process() is between taking the io pointer and the end of the copy */
     volatile int    io_users;
 
+    /*
+     * Pause, resume, flush and drain of the open PAL playback stream.  A node
+     * that leaves STREAMING (the client corks it, or its link goes idle) keeps
+     * its PAL stream open and pauses it, so that the next start is a resume and
+     * not a cold start.  WirePlumber suspends an idle node after a few seconds,
+     * which closes the stream as before.  The PAL calls are made by a control
+     * thread (pw_pal_pctl_thread()), never on the main loop or in process().
+     * All of it is under stream_lock and belongs to one open stream:
+     * pal_stream_open() and pw_pal_forget_stream_locked() reset it, except
+     * pause_enabled and no_pal_pause.
+     *   pause_enabled   node property pal.pause (default true)
+     *   no_pal_pause    a pause or resume failed once: this node closes the stream on pause
+     *   want_paused     the node is not STREAMING: the PAL stream should be paused
+     *   pal_paused      the PAL stream is paused
+     *   flush_req       a Flush command is to be done
+     *   drain_req       a Drain command is to be done
+     *   pctl_running    the control thread exists
+     * wr_users counts process() calls of a compressed offload node that are
+     * between deciding to call pal_stream_write() and its return.
+     */
+    bool            pause_enabled;
+    bool            no_pal_pause;
+    bool            want_paused;
+    bool            pal_paused;
+    bool            flush_req;
+    bool            drain_req;
+    bool            pctl_running;
+    volatile int    wr_users;
+
     bool is_sva;
     enum sva_state sva_state;           
     pal_stream_handle_t *sva_pal_handle;
@@ -491,6 +520,24 @@ struct pw_pal_io {
     uint64_t        held_ns;    /* when the last held-up call returned */
     uint32_t        held_ms;    /* how long that call was held up */
     const char     *held_what;  /* by which control call */
+    /*
+     * sink: pause, flush and drain, see pw_pal_pctl_thread().
+     *   hold        the writer starts no PAL write.  Set before the PAL stream is
+     *               paused: a write into a paused stream blocks in the driver with
+     *               PAL's stream mutex held, and the resume would wait behind it.
+     *               A stream that is closed while held does not play out its queue.
+     *   parked      the writer has seen hold and is in no PAL write
+     *   drain_req   play out the queue now (a Drain command); drain_ack counts the
+     *               times the writer did
+     *   refs        owners of this struct: the stream, until the closer thread has
+     *               joined the thread, and a control thread that waits for the writer
+     */
+    volatile bool   hold;
+    volatile bool   parked;
+    volatile bool   drain_req;
+    volatile uint32_t drain_ack;
+    int             refs;
+    uint64_t        flushed;    /* bytes a Flush command dropped from the queue */
 };
 
 /* room of the ring, in frames: about 0.7 s at 48 kHz, far more than ever queued */
@@ -790,8 +837,13 @@ static int pw_pal_writer_write(struct pw_pal_io *w, const uint8_t *data, uint32_
  * dropping it.  A rest shorter than one PAL write is filled up with silence, as
  * the PulseAudio plugin's sink does for its last buffer.  This is bounded:
  * a DSP that does not take the data must not hold the stream open.
+ *
+ * upto: the ring's write index to play up to, for a Drain command on a node
+ * that goes on playing (what arrives after the request is not part of it); NULL
+ * plays everything.
  */
-static void pw_pal_writer_flush(struct pw_pal_io *w, uint8_t *tmp, uint64_t *last_warn_ns)
+static void pw_pal_writer_flush(struct pw_pal_io *w, uint8_t *tmp, uint64_t *last_warn_ns,
+        const uint32_t *upto)
 {
     const uint32_t fs = w->frame_size;
     const uint64_t deadline = pw_pal_now_ns() + (uint64_t)PW_PAL_IO_DRAIN_MAX_MS * 1000000ull;
@@ -800,6 +852,8 @@ static void pw_pal_writer_flush(struct pw_pal_io *w, uint8_t *tmp, uint64_t *las
         uint32_t ridx, n, take;
         int32_t queued = spa_ringbuffer_get_read_index(&w->rb, &ridx);
 
+        if (upto != NULL && (int32_t)(*upto - ridx) < queued)
+            queued = (int32_t)(*upto - ridx);
         if (queued < (int32_t)fs)
             break;
         if (pw_pal_now_ns() > deadline) {
@@ -860,6 +914,31 @@ static void *pw_pal_writer_thread(void *arg)
             uint32_t ridx, n, skip;
             int32_t filled;
 
+            /*
+             * Between two PAL writes: a control thread that is about to pause the PAL
+             * stream asks for no more of them (hold).  The thread comes to rest here
+             * with `parked` set, and the control thread may then work on the ring.
+             * parked is cleared before hold is read, so that a stale parked from an
+             * earlier pause never says "at rest" to the next one.
+             */
+            __atomic_store_n(&w->parked, false, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&w->hold, __ATOMIC_SEQ_CST)) {
+                /* what is queued when it goes on is not a lag: a new window starts then */
+                lag.start_ns = 0;
+                __atomic_store_n(&w->parked, true, __ATOMIC_SEQ_CST);
+                break;
+            }
+            if (w->drain_req) {
+                /* a Drain command: play out what is queued now, also the rest that is shorter than a PAL write */
+                uint32_t upto;
+
+                spa_ringbuffer_get_write_index(&w->rb, &upto);
+                pw_pal_writer_flush(w, tmp, &last_warn_ns, &upto);
+                w->drain_req = false;
+                __atomic_add_fetch(&w->drain_ack, 1, __ATOMIC_SEQ_CST);
+                continue;
+            }
+
             filled = spa_ringbuffer_get_read_index(&w->rb, &ridx);
             if (filled < 0)
                 filled = 0;
@@ -896,8 +975,19 @@ static void *pw_pal_writer_thread(void *arg)
             }
         }
     }
-    /* asked to stop: nothing more is queued by now, play what is */
-    pw_pal_writer_flush(w, tmp, &last_warn_ns);
+    /*
+     * Asked to stop: nothing more is queued by now, play what is.  Not into a paused
+     * PAL stream, or one that is being paused: such a write blocks (see hold).
+     */
+    if (!__atomic_load_n(&w->hold, __ATOMIC_SEQ_CST)) {
+        pw_pal_writer_flush(w, tmp, &last_warn_ns, NULL);
+    } else {
+        uint32_t ridx;
+        int32_t queued = spa_ringbuffer_get_read_index(&w->rb, &ridx);
+
+        pw_log_info("playback writer: stopped with the PAL stream paused, %u ms of the queue was not played",
+                    queued > 0 ? (uint32_t)((uint64_t)queued / fs * 1000 / w->rate) : 0);
+    }
 out:
     free(tmp);
     pw_log_info("playback writer thread exited");
@@ -1034,6 +1124,7 @@ static int pw_pal_io_start(struct pw_userdata *udata)
         w->period = udata->sink_buf_size - udata->sink_buf_size % udata->frame_size;
     spa_ringbuffer_init(&w->rb);
     sem_init(&w->sem, 0, 0);
+    w->refs = 1;
     w->running = true;
     __sync_synchronize();
     if (pthread_create(&w->thread, NULL, capture ? pw_pal_reader_thread : pw_pal_writer_thread, w) != 0) {
@@ -1047,7 +1138,21 @@ static int pw_pal_io_start(struct pw_userdata *udata)
     return 0;
 }
 
-/* the thread has returned or is about to: join it, report, free */
+/*
+ * A reference is taken by a control thread under stream_lock while the stream
+ * still owns the struct, so that the closer thread's reap cannot free it from
+ * under the control thread's wait for the writer.
+ */
+static void pw_pal_io_unref(struct pw_pal_io *w)
+{
+    if (__atomic_sub_fetch(&w->refs, 1, __ATOMIC_SEQ_CST) == 0) {
+        sem_destroy(&w->sem);
+        free(w->buf);
+        free(w);
+    }
+}
+
+/* the thread has returned or is about to: join it, report, release the stream's reference */
 static void pw_pal_io_reap(struct pw_pal_io *w)
 {
     pthread_join(w->thread, NULL);
@@ -1064,9 +1169,7 @@ static void pw_pal_io_reap(struct pw_pal_io *w)
                     "were retried), longest write %u ms",
                     w->bytes, w->drained, w->padded, w->dropped, w->trimmed, w->slow, w->held_up,
                     w->retried, (uint32_t)(w->max_ns / 1000000ull));
-    sem_destroy(&w->sem);
-    free(w->buf);
-    free(w);
+    pw_pal_io_unref(w);
 }
 
 /*
@@ -1084,6 +1187,20 @@ static void pw_pal_io_request_stop(struct pw_pal_io *w)
 
 /* PAL streams that are being stopped and closed by a closer thread */
 static int pw_pal_pending_closers;
+/*
+ * detached helper threads that may still touch a node: the playback starter,
+ * the device switcher and the pause, resume, flush and drain thread.  They
+ * are counted from before pthread_create() until after their last use of the
+ * node, so that pw_pal_wait_for_closers() holds the node and the module back
+ * until they are gone.
+ */
+static int pw_pal_pending_ctl;
+
+static int pw_pal_pending_threads(void)
+{
+    return __atomic_load_n(&pw_pal_pending_closers, __ATOMIC_SEQ_CST) +
+           __atomic_load_n(&pw_pal_pending_ctl, __ATOMIC_SEQ_CST);
+}
 
 struct pw_pal_closer_arg {
     struct pw_pal_io *io;
@@ -1157,11 +1274,10 @@ void pw_pal_wait_for_closers(void)
 {
     int i;
 
-    for (i = 0; i < PW_PAL_CLOSER_WAIT_MS / 10 &&
-                __atomic_load_n(&pw_pal_pending_closers, __ATOMIC_SEQ_CST) > 0; i++)
+    for (i = 0; i < PW_PAL_CLOSER_WAIT_MS / 10 && pw_pal_pending_threads() > 0; i++)
         usleep(10000);
-    if (__atomic_load_n(&pw_pal_pending_closers, __ATOMIC_SEQ_CST) > 0)
-        pw_log_error("a PAL stream is still closing after %d ms", PW_PAL_CLOSER_WAIT_MS);
+    if (pw_pal_pending_threads() > 0)
+        pw_log_error("a PAL stream is still closing or being paused after %d ms", PW_PAL_CLOSER_WAIT_MS);
 }
 
 /* process(): hand a buffer to the writer thread; false when the ring has no room */
@@ -1257,6 +1373,7 @@ static uint32_t pw_pal_reader_pop(struct pw_userdata *udata, void *data, uint32_
 }
 
 static int close_pal_stream(struct pw_userdata *udata);
+static int pw_pal_close_stream_locked(struct pw_userdata *udata);
 static void pw_pal_fill_device(struct pw_userdata *udata, uint32_t i, pal_device_id_t id);
 
 static bool pw_pal_devices_equal(const pal_device_id_t *a, uint32_t na,
@@ -1356,6 +1473,11 @@ static int pw_pal_switch_devices_locked(const struct pw_pal_helper_arg *a, bool 
         if (pw_pal_devices_equal(udata->pal_device_id, udata->no_of_devices,
                     udata->active_device_id, udata->active_no_of_devices))
             return 0;
+        if (udata->want_paused || udata->pal_paused) {
+            /* a paused stream is not moved: the control thread switches when it has resumed it */
+            udata->switch_pending = true;
+            return 0;
+        }
         n = SPA_MIN(udata->no_of_devices, (uint32_t)MAX_DEVICES);
         memcpy(devs, udata->pal_device, n * sizeof(devs[0]));
         memcpy(ids, udata->pal_device_id, n * sizeof(ids[0]));
@@ -1388,6 +1510,553 @@ static int pw_pal_switch_devices_locked(const struct pw_pal_helper_arg *a, bool 
         udata->active_no_of_devices = n;
         memcpy(udata->active_device_id, ids, n * sizeof(ids[0]));
     }
+}
+
+/*
+ * Pause, resume, flush and drain of the open PAL playback stream.
+ *
+ * PAL's pause, resume, flush and drain take the stream mutex like a write
+ * does, so none of them runs on the main loop or in process().  They are made
+ * by one control thread per open stream.  The main loop only records what is
+ * wanted (want_paused when the node leaves or enters STREAMING, flush_req and
+ * drain_req for the Flush and Drain commands) and starts the thread unless it
+ * runs; the thread does one thing at a time until the PAL stream is as wanted.
+ *
+ * A write into a paused PCM stream blocks in the driver with PAL's stream mutex
+ * held, and the resume would wait behind it for ever.  So the sink's writer is
+ * asked to come to rest between two PAL writes (hold) before the PAL stream is
+ * paused, and is let go only after the resume.  process() goes on queueing
+ * into the ring meanwhile.  A compressed offload node writes from process();
+ * stream_ready is cleared for the same reason, and the pause waits for the
+ * process() calls that were already past that check (wr_users).
+ *
+ * What fails here closes the stream and the node goes on as it did before
+ * this existed: a cold start with the next buffer.  A pause or resume that
+ * fails also turns the pause off for the node (no_pal_pause).
+ */
+#define PW_PAL_PCTL_PARK_MS 1000
+
+enum { PW_PAL_PCTL_PAUSE, PW_PAL_PCTL_RESUME, PW_PAL_PCTL_FLUSH, PW_PAL_PCTL_DRAIN, PW_PAL_PCTL_SWITCH };
+
+/* caller holds stream_lock: the writer of the open stream with a reference taken, or NULL */
+static struct pw_pal_io *pw_pal_io_get_locked(struct pw_userdata *udata)
+{
+    struct pw_pal_io *w = udata->io;
+
+    if (w != NULL)
+        __atomic_add_fetch(&w->refs, 1, __ATOMIC_SEQ_CST);
+    return w;
+}
+
+/* the writer comes to rest between PAL writes; false if it does not within `ms` or is not running */
+static bool pw_pal_io_park(struct pw_pal_io *w, uint32_t ms)
+{
+    const uint64_t deadline = pw_pal_now_ns() + (uint64_t)ms * 1000000ull;
+
+    __atomic_store_n(&w->hold, true, __ATOMIC_SEQ_CST);
+    sem_post(&w->sem);
+    while (!__atomic_load_n(&w->parked, __ATOMIC_SEQ_CST)) {
+        if (!w->running || w->failed || pw_pal_now_ns() > deadline)
+            return false;
+        usleep(500);
+    }
+    /* a stream that is being closed is not to be paused: its handle goes away behind the closer thread */
+    return w->running && !w->failed;
+}
+
+static void pw_pal_io_unpark(struct pw_pal_io *w)
+{
+    __atomic_store_n(&w->hold, false, __ATOMIC_SEQ_CST);
+    sem_post(&w->sem);
+}
+
+/*
+ * The writer plays out what is queued, with the last write padded with silence to the size of
+ * a PAL write (PAL's own drain does nothing for PCM).  False if it did not within the bound or is
+ * not running.  Control thread only: one request at a time.
+ */
+static bool pw_pal_io_drain(struct pw_pal_io *w)
+{
+    const uint64_t deadline = pw_pal_now_ns() + (uint64_t)(PW_PAL_IO_DRAIN_MAX_MS + 500) * 1000000ull;
+    const uint32_t ack0 = __atomic_load_n(&w->drain_ack, __ATOMIC_SEQ_CST);
+
+    w->drain_req = true;
+    sem_post(&w->sem);
+    while (__atomic_load_n(&w->drain_ack, __ATOMIC_SEQ_CST) == ack0) {
+        if (!w->running || w->failed || pw_pal_now_ns() > deadline)
+            return false;
+        usleep(500);
+    }
+    return true;
+}
+
+/* the writer is parked: drop what is queued; returns bytes */
+static uint32_t pw_pal_io_discard(struct pw_pal_io *w)
+{
+    uint32_t ridx;
+    int32_t filled = spa_ringbuffer_get_read_index(&w->rb, &ridx);
+
+    if (filled <= 0)
+        return 0;
+    spa_ringbuffer_read_update(&w->rb, ridx + filled);
+    w->flushed += filled;
+    return (uint32_t)filled;
+}
+
+/* an offload node: no process() is inside pal_stream_write() any more (stream_ready is false) */
+static bool pw_pal_offload_quiesce(struct pw_userdata *udata, uint32_t ms)
+{
+    const uint64_t deadline = pw_pal_now_ns() + (uint64_t)ms * 1000000ull;
+
+    while (__atomic_load_n(&udata->wr_users, __ATOMIC_SEQ_CST) > 0) {
+        if (pw_pal_now_ns() > deadline)
+            return false;
+        usleep(500);
+    }
+    return true;
+}
+
+/* PAL flushes these stream types only (a low latency stream ignores it) */
+static bool pw_pal_flush_supported(const struct pw_userdata *udata)
+{
+    if (udata->stream_attributes == NULL)
+        return false;
+    switch (udata->stream_attributes->type) {
+    case PAL_STREAM_DEEP_BUFFER:
+    case PAL_STREAM_PCM_OFFLOAD:
+    case PAL_STREAM_PLAYBACK_BUS:
+    case PAL_STREAM_COMPRESSED:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static const char *pw_pal_node_name(const struct pw_userdata *udata)
+{
+    return udata->stream_props ? pw_properties_get(udata->stream_props, PW_KEY_NODE_NAME) : "";
+}
+
+/*
+ * The steps below are called by the control thread with stream_lock held and
+ * the stream current; each returns with the lock held.  *gone is set when the
+ * stream was closed meanwhile (nothing is left to do, the state is not touched).
+ * They return 0, or a PAL error after which the stream is to be closed.
+ */
+static int pw_pal_pctl_pause_locked(const struct pw_pal_helper_arg *a, bool *gone)
+{
+    struct pw_userdata *udata = a->udata;
+    struct pw_pal_io *w = pw_pal_io_get_locked(udata);
+    uint64_t t0 = pw_pal_now_ns();
+    int rc = 0;
+
+    *gone = false;
+    if (w == NULL)
+        __atomic_store_n(&udata->stream_ready, false, __ATOMIC_SEQ_CST);
+    udata->ctl_helpers++;
+    pthread_mutex_unlock(&udata->stream_lock);
+
+    /*
+     * What is queued was handed over before the node paused: it is played, as a PCM sink
+     * plays what it has when a client corks.  Left in the ring it would sound after the
+     * resume, behind the new audio for good.
+     */
+    if (w != NULL && !pw_pal_io_drain(w))
+        pw_log_warn("%s: the queue was not played out before the pause", pw_pal_node_name(udata));
+
+    if (w != NULL ? !pw_pal_io_park(w, PW_PAL_PCTL_PARK_MS) :
+                    !pw_pal_offload_quiesce(udata, PW_PAL_PCTL_PARK_MS)) {
+        pw_log_warn("%s: the PAL writes did not stop for the pause", pw_pal_node_name(udata));
+        rc = -ETIMEDOUT;
+    } else {
+        pw_pal_ctl_begin(&udata->ctl, "pal_stream_pause");
+        rc = pal_stream_pause(a->handle);
+        pw_pal_ctl_end(&udata->ctl);
+    }
+
+    pthread_mutex_lock(&udata->stream_lock);
+    if (w != NULL)
+        pw_pal_io_unref(w);
+    if (!pw_pal_helper_current(a)) {
+        *gone = true;
+        return rc;
+    }
+    udata->ctl_helpers--;
+    if (rc == 0) {
+        udata->pal_paused = true;
+        pw_log_info("%s: PAL stream paused after %u ms", pw_pal_node_name(udata),
+                    (uint32_t)((pw_pal_now_ns() - t0) / 1000000ull));
+    } else if (rc == -ETIMEDOUT) {
+        pw_log_error("%s: could not pause the PAL stream, closing it", pw_pal_node_name(udata));
+    } else {
+        pw_log_error("%s: pal_stream_pause failed: %d, closing the stream and not pausing it again",
+                     pw_pal_node_name(udata), rc);
+        udata->no_pal_pause = true;
+    }
+    return rc;
+}
+
+static int pw_pal_pctl_resume_locked(const struct pw_pal_helper_arg *a, bool *gone)
+{
+    struct pw_userdata *udata = a->udata;
+    struct pw_pal_io *w = pw_pal_io_get_locked(udata);
+    uint64_t t0 = pw_pal_now_ns();
+    int rc;
+
+    *gone = false;
+    udata->ctl_helpers++;
+    pthread_mutex_unlock(&udata->stream_lock);
+
+    pw_pal_ctl_begin(&udata->ctl, "pal_stream_resume");
+    rc = pal_stream_resume(a->handle);
+    pw_pal_ctl_end(&udata->ctl);
+
+    pthread_mutex_lock(&udata->stream_lock);
+    if (w != NULL && (rc != 0 || !pw_pal_helper_current(a)))
+        pw_pal_io_unref(w);
+    if (!pw_pal_helper_current(a)) {
+        *gone = true;
+        return rc;
+    }
+    udata->ctl_helpers--;
+    if (rc != 0) {
+        pw_log_error("%s: pal_stream_resume failed: %d, closing the stream and not pausing it again",
+                     pw_pal_node_name(udata), rc);
+        udata->no_pal_pause = true;
+        return rc;
+    }
+    udata->pal_paused = false;
+    if (w != NULL) {
+        pw_pal_io_unpark(w);
+        pw_pal_io_unref(w);
+    } else {
+        __atomic_store_n(&udata->stream_ready, true, __ATOMIC_SEQ_CST);
+    }
+    pw_log_info("%s: PAL stream resumed after %u ms", pw_pal_node_name(udata),
+                (uint32_t)((pw_pal_now_ns() - t0) / 1000000ull));
+    return 0;
+}
+
+/*
+ * A Flush command: what is queued is dropped, and where PAL supports it what
+ * the DSP holds as well.  PAL flushes a paused stream only, so a stream that
+ * runs is paused for it and left paused: the next step of the thread resumes
+ * it, as it does for any paused stream whose node is streaming.  A paused
+ * stream stays paused.  Where PAL does not flush (a low latency stream) the
+ * queue is dropped and the stream goes on.
+ */
+static int pw_pal_pctl_flush_locked(const struct pw_pal_helper_arg *a, bool *gone)
+{
+    struct pw_userdata *udata = a->udata;
+    const bool was_paused = udata->pal_paused;
+    const bool pal_flush = udata->pause_enabled && !udata->no_pal_pause && pw_pal_flush_supported(udata);
+    struct pw_pal_io *w = pw_pal_io_get_locked(udata);
+    uint32_t dropped = 0;
+    bool paused_here = false;
+    int rc = 0, frc = 0;
+
+    *gone = false;
+    udata->flush_req = false;
+    if (w == NULL && !was_paused)
+        __atomic_store_n(&udata->stream_ready, false, __ATOMIC_SEQ_CST);
+    udata->ctl_helpers++;
+    pthread_mutex_unlock(&udata->stream_lock);
+
+    if (!was_paused && (w != NULL ? !pw_pal_io_park(w, PW_PAL_PCTL_PARK_MS) :
+                                    !pw_pal_offload_quiesce(udata, PW_PAL_PCTL_PARK_MS))) {
+        pw_log_warn("%s: the PAL writes did not stop for the flush", pw_pal_node_name(udata));
+        rc = -ETIMEDOUT;
+    } else {
+        if (w != NULL)
+            dropped = pw_pal_io_discard(w);
+        if (pal_flush) {
+            if (!was_paused) {
+                pw_pal_ctl_begin(&udata->ctl, "pal_stream_pause");
+                rc = pal_stream_pause(a->handle);
+                pw_pal_ctl_end(&udata->ctl);
+                paused_here = rc == 0;
+            }
+            if (rc == 0) {
+                pw_pal_ctl_begin(&udata->ctl, "pal_stream_flush");
+                frc = pal_stream_flush(a->handle);
+                pw_pal_ctl_end(&udata->ctl);
+            }
+        }
+    }
+
+    pthread_mutex_lock(&udata->stream_lock);
+    if (!pw_pal_helper_current(a)) {
+        if (w != NULL)
+            pw_pal_io_unref(w);
+        *gone = true;
+        return rc;
+    }
+    udata->ctl_helpers--;
+    if (paused_here)
+        udata->pal_paused = true;
+    if (rc == -ETIMEDOUT) {
+        pw_log_error("%s: could not pause the PAL stream for the flush, closing it", pw_pal_node_name(udata));
+    } else if (rc != 0) {
+        pw_log_error("%s: pal_stream_pause for the flush failed: %d, closing the stream and not pausing it again",
+                     pw_pal_node_name(udata), rc);
+        udata->no_pal_pause = true;
+    } else {
+        pw_log_info("%s: flush: dropped %u ms of queued audio%s%s", pw_pal_node_name(udata),
+                    w != NULL && w->rate && w->frame_size ?
+                        (uint32_t)((uint64_t)dropped / w->frame_size * 1000 / w->rate) : 0,
+                    pal_flush ? (frc ? ", pal_stream_flush failed" : ", pal_stream_flush done") : "",
+                    pal_flush || was_paused ? "" : " (PAL does not flush this stream type)");
+        if (frc)
+            pw_log_warn("%s: pal_stream_flush failed: %d", pw_pal_node_name(udata), frc);
+        if (!udata->pal_paused) {
+            /* nothing was paused: the node goes on */
+            if (w != NULL)
+                pw_pal_io_unpark(w);
+            else
+                __atomic_store_n(&udata->stream_ready, true, __ATOMIC_SEQ_CST);
+        }
+    }
+    if (w != NULL)
+        pw_pal_io_unref(w);
+    return rc;
+}
+
+/*
+ * A Drain command: the audio that was handed over is played to its end.  A
+ * PCM node's writer plays out its queue, also the rest that is shorter than a
+ * PAL write (PAL's own drain does nothing for PCM).  A compressed offload
+ * stream is drained by PAL, partially as the PulseAudio plugin does, which
+ * keeps the DSP's decoder state for the next track.  A paused stream has
+ * nothing to play out.
+ */
+static int pw_pal_pctl_drain_locked(const struct pw_pal_helper_arg *a, bool *gone)
+{
+    struct pw_userdata *udata = a->udata;
+    struct pw_pal_io *w;
+    uint64_t t0 = pw_pal_now_ns();
+    int rc = 0;
+
+    *gone = false;
+    udata->drain_req = false;
+    if (udata->want_paused || udata->pal_paused) {
+        pw_log_info("%s: drain: the stream is paused, nothing to play out", pw_pal_node_name(udata));
+        return 0;
+    }
+    w = pw_pal_io_get_locked(udata);
+    udata->ctl_helpers++;
+    pthread_mutex_unlock(&udata->stream_lock);
+
+    if (w != NULL) {
+        if (!pw_pal_io_drain(w))
+            rc = -ETIMEDOUT;
+    } else {
+        pw_pal_ctl_begin(&udata->ctl, "pal_stream_drain");
+        rc = pal_stream_drain(a->handle, PAL_DRAIN_PARTIAL);
+        pw_pal_ctl_end(&udata->ctl);
+    }
+
+    pthread_mutex_lock(&udata->stream_lock);
+    if (w != NULL)
+        pw_pal_io_unref(w);
+    if (!pw_pal_helper_current(a)) {
+        *gone = true;
+        return 0;
+    }
+    udata->ctl_helpers--;
+    /* a drain that fails is no reason to close the stream */
+    if (rc != 0)
+        pw_log_warn("%s: drain failed: %d", pw_pal_node_name(udata), rc);
+    else
+        pw_log_info("%s: drain: done after %u ms", pw_pal_node_name(udata),
+                    (uint32_t)((pw_pal_now_ns() - t0) / 1000000ull));
+    return 0;
+}
+
+static void *pw_pal_pctl_thread(void *arg)
+{
+    struct pw_pal_helper_arg *a = arg;
+    struct pw_userdata *udata = a->udata;
+    pal_device_id_t reset_ids[MAX_DEVICES];
+    uint32_t reset_n = 0;
+
+    pthread_mutex_lock(&udata->stream_lock);
+    for (;;) {
+        bool gone = false;
+        int act, rc;
+
+        if (!pw_pal_helper_current(a))
+            break;
+        /*
+         * A pause first, then a flush of the paused stream, then the resume,
+         * then a route change that was only recorded, then a drain of the
+         * running stream.  A route that changed while the stream was paused,
+         * or while a flush of an offload stream that PAL does not pause had
+         * stream_ready cleared, was recorded in switch_pending.  It is applied
+         * as soon as the stream runs again, and also when the node was
+         * corked and uncorked before this thread paused anything: then there
+         * is no pause or resume to follow.  A switcher thread that is running
+         * applies it itself.
+         */
+        if (udata->want_paused && !udata->pal_paused)
+            act = PW_PAL_PCTL_PAUSE;
+        else if (udata->flush_req)
+            act = PW_PAL_PCTL_FLUSH;
+        else if (!udata->want_paused && udata->pal_paused)
+            act = PW_PAL_PCTL_RESUME;
+        else if (udata->switch_pending && !udata->want_paused && !udata->pal_paused &&
+                 udata->stream_ready && !udata->switcher_running)
+            act = PW_PAL_PCTL_SWITCH;
+        else if (udata->drain_req)
+            act = PW_PAL_PCTL_DRAIN;
+        else {
+            udata->pctl_running = false;
+            break;
+        }
+
+        if (act == PW_PAL_PCTL_SWITCH) {
+            udata->switch_pending = false;
+            rc = pw_pal_switch_devices_locked(a, &gone);
+            if (gone)
+                break;
+            if (rc != 0) {
+                /* the stream stays open on the devices it had: the card is told, nothing is closed */
+                reset_n = udata->active_no_of_devices;
+                memcpy(reset_ids, udata->active_device_id, sizeof(reset_ids));
+            }
+            continue;
+        }
+
+        switch (act) {
+        case PW_PAL_PCTL_PAUSE:
+            rc = pw_pal_pctl_pause_locked(a, &gone);
+            break;
+        case PW_PAL_PCTL_FLUSH:
+            rc = pw_pal_pctl_flush_locked(a, &gone);
+            break;
+        case PW_PAL_PCTL_RESUME:
+            rc = pw_pal_pctl_resume_locked(a, &gone);
+            break;
+        default:
+            rc = pw_pal_pctl_drain_locked(a, &gone);
+            break;
+        }
+        if (gone)
+            break;
+        if (rc != 0) {
+            /* a cold start with the next buffer, as before pausing existed */
+            pw_pal_close_stream_locked(udata);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&udata->stream_lock);
+
+    if (reset_n)
+        pw_pal_card_node_devices_reset(pw_context_get_main_loop(udata->context),
+                udata->card_binding, reset_ids, reset_n);
+    free(a);
+    __atomic_sub_fetch(&pw_pal_pending_ctl, 1, __ATOMIC_SEQ_CST);
+    return NULL;
+}
+
+/* caller holds stream_lock, the stream is open: start the control thread unless it runs */
+static int pw_pal_start_pctl_locked(struct pw_userdata *udata)
+{
+    struct pw_pal_helper_arg *a;
+    pthread_t t;
+
+    if (udata->pctl_running)
+        return 0;
+    a = calloc(1, sizeof(*a));
+    if (a == NULL)
+        return -ENOMEM;
+    a->udata = udata;
+    a->handle = udata->stream_handle;
+    a->gen = udata->open_gen;
+    udata->pctl_running = true;
+    __atomic_add_fetch(&pw_pal_pending_ctl, 1, __ATOMIC_SEQ_CST);
+    if (pthread_create(&t, NULL, pw_pal_pctl_thread, a) != 0) {
+        __atomic_sub_fetch(&pw_pal_pending_ctl, 1, __ATOMIC_SEQ_CST);
+        udata->pctl_running = false;
+        free(a);
+        pw_log_error("could not create the pause/resume thread");
+        return -EAGAIN;
+    }
+    pthread_detach(t);
+    return 0;
+}
+
+/*
+ * The node left STREAMING.  Main loop.  True: the PAL stream stays open and a
+ * control thread pauses it.  False: it cannot be paused (a source, a stream
+ * that is still starting, the pause is off or failed before) and the caller
+ * closes it.
+ */
+static bool pw_pal_pause_stream(struct pw_userdata *udata)
+{
+    bool paused = false;
+
+    pthread_mutex_lock(&udata->stream_lock);
+    if (udata->pause_enabled && !udata->no_pal_pause && udata->isplayback &&
+        udata->stream_handle != NULL && udata->stream_ready && !udata->stop_requested &&
+        (udata->is_offload || udata->io != NULL)) {
+        udata->want_paused = true;
+        paused = pw_pal_start_pctl_locked(udata) == 0;
+        if (!paused)
+            udata->want_paused = false;
+    }
+    pthread_mutex_unlock(&udata->stream_lock);
+    return paused;
+}
+
+/*
+ * The node entered STREAMING.  Main loop.  True: it has an open PAL playback
+ * stream, which a control thread resumes if it was paused; nothing is left to
+ * start.  False: no stream, the caller starts one.
+ */
+static bool pw_pal_resume_stream(struct pw_userdata *udata)
+{
+    bool handled = false, close_it = false;
+
+    pthread_mutex_lock(&udata->stream_lock);
+    if (udata->isplayback && udata->stream_handle != NULL) {
+        udata->want_paused = false;
+        if (!udata->pal_paused && !udata->pctl_running)
+            handled = true;     /* the pause never happened */
+        else if (pw_pal_start_pctl_locked(udata) == 0)
+            handled = true;
+        else
+            close_it = true;    /* cannot resume it: cold start */
+    }
+    pthread_mutex_unlock(&udata->stream_lock);
+    if (close_it)
+        close_pal_stream(udata);
+    return handled;
+}
+
+/* a Flush or Drain command; main loop */
+static void pw_pal_stream_command(void *d, const struct spa_command *command)
+{
+    struct pw_userdata *udata = d;
+    const uint32_t id = SPA_NODE_COMMAND_ID(command);
+
+    if (udata->is_sva || !udata->isplayback ||
+        (id != SPA_NODE_COMMAND_Flush && id != SPA_NODE_COMMAND_Drain))
+        return;
+    pthread_mutex_lock(&udata->stream_lock);
+    if (udata->stream_handle == NULL || !udata->stream_ready) {
+        pw_log_debug("%s: %s command without a started PAL stream", pw_pal_node_name(udata),
+                     id == SPA_NODE_COMMAND_Flush ? "Flush" : "Drain");
+    } else {
+        if (id == SPA_NODE_COMMAND_Flush)
+            udata->flush_req = true;
+        else
+            udata->drain_req = true;
+        if (pw_pal_start_pctl_locked(udata) != 0) {
+            udata->flush_req = false;
+            udata->drain_req = false;
+        }
+    }
+    pthread_mutex_unlock(&udata->stream_lock);
 }
 
 static void *pw_pal_starter_thread(void *arg)
@@ -1482,6 +2151,8 @@ static void *pw_pal_starter_thread(void *arg)
                 udata->card_binding, reset_ids, reset_n);
 out:
     free(a);
+    /* the last use of the node: the destroy of the node may go on now */
+    __atomic_sub_fetch(&pw_pal_pending_ctl, 1, __ATOMIC_SEQ_CST);
     return NULL;
 }
 
@@ -1519,6 +2190,7 @@ static void *pw_pal_switcher_thread(void *arg)
         pw_pal_card_node_devices_reset(pw_context_get_main_loop(udata->context),
                 udata->card_binding, reset_ids, reset_n);
     free(a);
+    __atomic_sub_fetch(&pw_pal_pending_ctl, 1, __ATOMIC_SEQ_CST);
     return NULL;
 }
 
@@ -1540,10 +2212,12 @@ static int pw_pal_start_switcher_locked(struct pw_userdata *udata)
         a->handle = udata->stream_handle;
         a->gen = udata->open_gen;
         udata->switcher_running = true;
+        __atomic_add_fetch(&pw_pal_pending_ctl, 1, __ATOMIC_SEQ_CST);
         if (pthread_create(&t, NULL, pw_pal_switcher_thread, a) == 0) {
             pthread_detach(t);
             return 0;
         }
+        __atomic_sub_fetch(&pw_pal_pending_ctl, 1, __ATOMIC_SEQ_CST);
         udata->switcher_running = false;
         free(a);
     }
@@ -2603,30 +3277,22 @@ static void pw_pal_forget_stream_locked(struct pw_userdata *udata)
     /* a helper thread that is still inside a PAL call finds its stream gone and leaves these alone */
     udata->ctl_helpers = 0;
     udata->switcher_running = false;
+    udata->want_paused = false;
+    udata->pal_paused = false;
+    udata->flush_req = false;
+    udata->drain_req = false;
+    udata->pctl_running = false;
 }
 
-static int close_pal_stream(struct pw_userdata *udata)
+/*
+ * Close the open PAL stream; caller holds stream_lock.  The stream is gone for
+ * the plugin when this returns 0: a closer thread stops and closes it.
+ */
+static int pw_pal_close_stream_locked(struct pw_userdata *udata)
 {
     struct pw_pal_io *w = NULL;
     int rc = -1;
-    if (udata->is_sva) {
-        if (udata->sva_pal_handle) {
-            pal_stream_stop(udata->sva_pal_handle);
-            pal_stream_close(udata->sva_pal_handle);
-            udata->sva_pal_handle = NULL;
-        }
-        udata->sva_rt.lab_draining = false;
-        if (udata->sva_rt.lab_dump_fp) {
-            fclose(udata->sva_rt.lab_dump_fp);
-            udata->sva_rt.lab_dump_fp = NULL;
-            pw_log_warn("[SVA] LAB dump: file closed (stream torn down "
-                        "mid-drain, %u/%u bytes captured)",
-                        udata->sva_rt.lab_bytes_read, udata->sva_rt.lab_bytes_total);
-        }
-        return 0;
-    }
 
-    pthread_mutex_lock(&udata->stream_lock);
     if (udata->stream_handle) {
         pw_log_debug("closing PAL stream handle=%p offload=%d",
                 udata->stream_handle, udata->is_offload);
@@ -2662,7 +3328,6 @@ static int close_pal_stream(struct pw_userdata *udata)
         rc = pw_pal_close_in_background(w, udata->stream_handle);
         if (rc == 0) {
             pw_pal_forget_stream_locked(udata);
-            pthread_mutex_unlock(&udata->stream_lock);
             return 0;
         }
         /* no thread: wait here */
@@ -2680,6 +3345,33 @@ static int close_pal_stream(struct pw_userdata *udata)
     }
     else
         rc = 0;
+
+    return rc;
+}
+
+static int close_pal_stream(struct pw_userdata *udata)
+{
+    int rc;
+
+    if (udata->is_sva) {
+        if (udata->sva_pal_handle) {
+            pal_stream_stop(udata->sva_pal_handle);
+            pal_stream_close(udata->sva_pal_handle);
+            udata->sva_pal_handle = NULL;
+        }
+        udata->sva_rt.lab_draining = false;
+        if (udata->sva_rt.lab_dump_fp) {
+            fclose(udata->sva_rt.lab_dump_fp);
+            udata->sva_rt.lab_dump_fp = NULL;
+            pw_log_warn("[SVA] LAB dump: file closed (stream torn down "
+                        "mid-drain, %u/%u bytes captured)",
+                        udata->sva_rt.lab_bytes_read, udata->sva_rt.lab_bytes_total);
+        }
+        return 0;
+    }
+
+    pthread_mutex_lock(&udata->stream_lock);
+    rc = pw_pal_close_stream_locked(udata);
     pthread_mutex_unlock(&udata->stream_lock);
 
     return rc;
@@ -2982,6 +3674,11 @@ static void pw_pal_stream_start(struct pw_userdata *udata)
     udata->switch_pending = false;
     udata->ctl_helpers = 0;
     udata->switcher_running = false;
+    udata->want_paused = false;
+    udata->pal_paused = false;
+    udata->flush_req = false;
+    udata->drain_req = false;
+    udata->pctl_running = false;
     open_gen = ++udata->open_gen;
     open_handle = udata->stream_handle;
     {
@@ -3071,8 +3768,10 @@ static void pw_pal_stream_start(struct pw_userdata *udata)
         sa->udata = udata;
         sa->handle = open_handle;
         sa->gen = open_gen;
+        __atomic_add_fetch(&pw_pal_pending_ctl, 1, __ATOMIC_SEQ_CST);
         if (pthread_create(&udata->starter_thread, NULL,
                            pw_pal_starter_thread, sa) != 0) {
+            __atomic_sub_fetch(&pw_pal_pending_ctl, 1, __ATOMIC_SEQ_CST);
             free(sa);
             pw_log_error("could not create the starter thread");
             rc = -EAGAIN;
@@ -3121,12 +3820,14 @@ static void pw_pal_change_stream_state(void *d, enum pw_stream_state old,
         }
         break;
     case PW_STREAM_STATE_PAUSED:
-        if (!udata->is_sva) {
+        /* a playback stream is paused where PAL can, anything else is closed */
+        if (!udata->is_sva && !pw_pal_pause_stream(udata)) {
             close_pal_stream(udata);
         }
         break;
     case PW_STREAM_STATE_STREAMING:
-        if (!udata->is_sva) {
+        /* a paused stream is resumed; without an open stream a new one is started */
+        if (!udata->is_sva && !pw_pal_resume_stream(udata)) {
             pw_pal_stream_start(udata);
         }
         break;
@@ -3217,7 +3918,19 @@ static void pw_pal_process_stream(void *d)
                 }
             }
             
+            /*
+             * A pause of the stream (stream_ready false) waits for the writes that are
+             * past this point (wr_users), and no new one starts: a write into a paused
+             * PAL stream blocks with PAL's stream mutex held.
+             */
+            __atomic_add_fetch(&udata->wr_users, 1, __ATOMIC_SEQ_CST);
+            if (!__atomic_load_n(&udata->stream_ready, __ATOMIC_SEQ_CST)) {
+                __atomic_sub_fetch(&udata->wr_users, 1, __ATOMIC_SEQ_CST);
+                pw_stream_queue_buffer(udata->stream, buf);
+                return;
+            }
             rc = pal_stream_write(udata->stream_handle, &pal_buf);
+            __atomic_sub_fetch(&udata->wr_users, 1, __ATOMIC_SEQ_CST);
             if (udata->is_offload)
                 pw_log_debug("compressed write rc=%d requested=%u ready=%d",
                         rc, size, udata->pal_ready);
@@ -3429,7 +4142,8 @@ static const struct pw_stream_events pw_pal_stream_events = {
     .destroy = pw_pal_destroy_stream,
     .state_changed = pw_pal_change_stream_state,
     .process = pw_pal_process_stream,
-    .param_changed = pw_pal_change_stream_param
+    .param_changed = pw_pal_change_stream_param,
+    .command = pw_pal_stream_command
 };
 
 static const struct spa_pod *pw_pal_build_aac_format(
@@ -4374,6 +5088,12 @@ static int pw_pal_card_set_devices(void *data, const pal_device_id_t *ids, uint3
         pw_log_debug("route change while the stream is starting, deferred");
         goto out;
     }
+    if (udata->want_paused || udata->pal_paused) {
+        /* a paused stream is not moved; the control thread switches it after the resume */
+        udata->switch_pending = true;
+        pw_log_debug("route change while the stream is paused, deferred");
+        goto out;
+    }
     /*
      * pal_stream_set_device() waits for the write or read PAL has in flight
      * and the I/O thread waits for it in turn, so it is not called here:
@@ -4673,6 +5393,11 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
     }
 
     pw_pal_fetch_audio_info(udata->stream_props, &udata->info);
+    /* pal.pause = false: a corked playback stream is closed as before, nothing is paused in PAL */
+    str = pw_properties_get(udata->stream_props, "pal.pause");
+    if (str == NULL)
+        str = pw_properties_get(props, "pal.pause");
+    udata->pause_enabled = udata->isplayback && !udata->is_sva && (str == NULL || spa_atob(str));
     udata->pin_rate     = pw_properties_get(udata->stream_props, PW_KEY_AUDIO_RATE) != NULL;
     udata->pin_channels = pw_properties_get(udata->stream_props, PW_KEY_AUDIO_CHANNELS) != NULL;
     udata->pin_format   = pw_properties_get(udata->stream_props, PW_KEY_AUDIO_FORMAT) != NULL;

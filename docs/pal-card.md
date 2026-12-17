@@ -294,7 +294,9 @@ hands over.
   (`stopped after 500 ms, N ms of the queue was not played` in the log). It
   does not wait for PAL or the DSP to play out what they already have:
   `pal_stream_drain()` is a no-op for PCM streams in `SessionAlsaPcm` and only
-  an end-of-stream marker with `SessionAgm`, so the plugin does not call it.
+  an end-of-stream marker with `SessionAgm`, so the plugin does not call it for PCM
+  streams (a `Drain` command is played out by this thread; see "Pause, resume,
+  flush and drain").
 * Audio that arrives while PAL is still being started (the start runs in a
   thread, and `process()` drops buffers until it is ready) is not queued. Queueing
   it would make the stream permanently late by the start time, which is the
@@ -432,38 +434,73 @@ stream or lose audio that does not have to be lost.
   fit. A switch that is short enough for the queue to drain, under three
   writes or 40 ms of standing queue, loses nothing.
 
-### Pause, resume and flush
+### Pause, resume, flush and drain
 
 What reaches the plugin is the state of its `pw_stream`: `PAUSED` when no
 client is linked to the node (a client that corks its stream does the same:
 `pa_stream_cork()` in pipewire-pulse becomes `pw_stream_set_active(false)`),
-and `STREAMING` when one is. PipeWire sends no flush or drain command to a
-node it does not own: `pw_stream_flush()` goes to the node of the stream that
-is flushed (in pipewire-pulse that is the client's stream, which holds the
-client's buffer), so the plugin gets no flush event, and nothing that was
-already handed to the graph is taken back. What is left after a flush is the
-audio of one graph cycle, the plugin's ring (normally one or two writes) and
-what PAL holds.
+and `STREAMING` when one is. A flush or a drain reaches a node the plugin owns
+only as a node command (`pw-cli send-command <node-id> Flush '{}'`, or
+`Drain`): `pw_stream_flush()` of a client goes to the node of the client's own
+stream, which holds the client's buffer, and never to the sink.
 
-* `PAUSED` closes the PAL stream and `STREAMING` opens and starts a new one;
-  the plugin does not call `pal_stream_pause()`, `pal_stream_resume()`,
-  `pal_stream_flush()` or `pal_stream_drain()`. A pause plays out what the
-  writer has queued (normally under 40 ms, at most 500 ms), and the stop and
-  the close run in the closer thread, so the main loop is not held up by them
-  (a 600 ms `pal_stream_stop()` was a 645 ms stall of the main loop before).
-* The next `STREAMING` does not wait for the old stream to be closed; it opens
-  a second PAL stream while the first is still stopping.
-* A resume is a cold start of the PAL stream. The audio that arrives while
-  `pal_stream_start()` runs is not played (`N ms of audio arrived while PAL was
-  starting and was not played`), so after every uncork the client loses the
-  time of the PAL start: on the stub with a 150 ms start 150 to 170 ms of the
-  ramp is missing after the uncork, and nothing is repeated or played late.
-  The time of the PAL start is in `pal_stream_start returned after N ms`.
-* A compressed offload stream is closed the same way. Its PAL buffer is not
-  played out and no drain is requested, so a pause or the end of a track cuts
-  what PAL still holds. This was not tried, the stub has no compressed stream,
-  and it is the case where `pal_stream_pause()`, `pal_stream_resume()` and
-  `pal_stream_drain()` (as in the PulseAudio plugin) would matter.
+The PulseAudio plugin does this for its compressed sink only (the flush
+callback is `pal_stream_pause()` and `pal_stream_flush()`, the drain callback
+is `pal_stream_drain(PAL_DRAIN_PARTIAL)`); its PCM sinks never pause. Here the
+PCM sinks pause as well, because that keeps the DSP stream open and avoids the
+PAL start time at every uncork. If anything of it fails the plugin does what
+it did before: it closes the PAL stream, and the next buffer is a cold start.
+
+* `PAUSED` plays out what the writer has queued (normally under 40 ms), parks
+  the writer thread, and then calls `pal_stream_pause()`. The writer is parked
+  first on purpose: PAL keeps the stream mutex for the whole of a write, and a
+  write into a paused PCM stream blocks, so the later `pal_stream_resume()`
+  would wait behind it for ever. `process()` goes on queueing into the ring
+  meanwhile. A compressed offload node writes from `process()`: it stops
+  accepting buffers and waits for the writes already in flight before the
+  pause.
+* `STREAMING` after a pause calls `pal_stream_resume()` and lets the writer go
+  (`PAL stream resumed after N ms`). The PAL start time is not paid again: on
+  the stub with a 150 ms start the ramp has no gap at the uncork, and nothing
+  is repeated. The `PAL stream paused after N ms` line has the time of the
+  pause.
+* A pause, a resume or a flush runs in a thread of its own per stream, so the
+  main loop is never held up by it (a 300 ms `pal_stream_pause()` and a 300 ms
+  `pal_stream_resume()` left the answer time of `pw-cli info` at 29 ms at most).
+  The thread does the steps in this order: pause, flush, resume, drain. Several
+  commands that come in while it runs are folded into one run.
+* `Flush` throws away what the writer has queued (`flush: dropped N ms of queued
+  audio`). For a deep buffer, PCM offload and compressed stream the plugin then
+  calls `pal_stream_pause()`, `pal_stream_flush()` and `pal_stream_resume()`, so
+  that what PAL holds is dropped as well (PAL flushes only a paused stream). A
+  low latency stream ignores `pal_stream_flush()`, so there only the plugin's
+  queue is dropped and the PAL stream is not paused. A failed
+  `pal_stream_flush()` is only a warning. A `Flush` of a corked stream drops
+  the queue and flushes PAL, and the stream stays paused.
+* `Drain` plays out the queue (`drain: done after N ms`). A PCM stream is
+  drained by the writer up to the write position at the time of the command, so
+  audio that keeps arriving does not make it run on (the stub: 20 to 30 ms). A
+  compressed offload stream calls `pal_stream_drain(PAL_DRAIN_PARTIAL)`, as the
+  PulseAudio plugin does. A drain of a corked stream has nothing to play out
+  and is skipped.
+* WirePlumber suspends a node that has been idle for about 5 s (the format is
+  cleared). That closes a paused PAL stream; the writer is let go first, so
+  nothing is written into the paused stream, and the next start is a cold
+  start. Until then the PAL stream stays open, which costs power. The node
+  property `pal.pause = false` turns the pause off for a node: `PAUSED` then
+  closes the PAL stream as before. SVA and capture nodes never pause.
+* A route change while the stream is paused waits for the resume and is applied
+  after it.
+* If `pal_stream_pause()`, `pal_stream_resume()` or the pause for a flush fails,
+  the stream is closed (in the closer thread) and the node does not pause in
+  PAL again; the next `STREAMING` is a cold start. A writer that does not come
+  to rest within 1 s also closes the stream, but does not switch the pause off.
+* Audio that arrives while the PAL pause, flush or resume is slow (stub: 600 ms
+  and 400 ms) fills the ring and is trimmed by the lag rule, which is the
+  latency bound. With PAL calls of a few ms nothing is lost.
+* The compressed offload paths (`wr_users`, `pal_stream_drain`) were only
+  reviewed: the stub has no compressed stream, and nothing of this has been
+  heard on hardware.
 
 ## Volume and mute
 
@@ -650,6 +687,16 @@ key has not been checked on hardware.
 * The sound card name is read from `/proc/asound/cards` once, when the card
   module loads. PAL has to have found the card by then (it waits for it in
   `pal_init`), so the file exists on a real board.
+* A corked PCM stream stays open in PAL until WirePlumber suspends the node
+  (about 5 s); that is the price of an uncork without the PAL start time. A
+  client that wants the cold start (the KPI script `pw-pal-kpi.sh`) has to wait
+  longer than that between runs, or set `pal.pause = false` on the node.
+* A PAL `pause`, `flush` or `resume` that takes hundreds of ms makes the audio
+  that arrives meanwhile queue up, and the part that does not fit in the ring or
+  exceeds the lag bound is dropped (test 92). With calls of a few ms nothing is
+  lost.
+* `Flush` and `Drain` reach a plugin sink only as node commands
+  (`pw-cli send-command`); a client's `pw_stream_flush()` does not.
 * A `pal.targets` file is read when PipeWire starts. Changing it needs a
   restart of PipeWire.
 
@@ -687,6 +734,7 @@ Lines to look for (the system-wide service names differ on Yocto):
 | `pal_stream_write of N bytes (N ms of audio) took N ms, N ms of it waiting for <PAL call>` | the I/O thread was held up by a PAL start, stop or switch, not by the DSP |
 | `pal_stream_write failed: E while PAL is busy with <PAL call>, trying again` | a failed write while a control call runs; the data is kept |
 | `PAL stream P closed in the background: I/O thread ended after N ms, pal_stream_stop took N ms, pal_stream_close took N ms` | **the end of every PAL stream**: how long the writer or reader needed to end, and the two PAL calls took (a long first number is a write or read stuck in the DSP, or a start or a switch that was running) |
+| `a PAL stream is still closing or being paused after N ms` | the destroy of a node waited for a close, start, device switch or pause/flush thread that did not end in time (it waits 20 s at most) |
 | `keeping route 'R' on device ID D` (WirePlumber) | keep-route hook acted |
 | `sound card 'S': using the pal.targets entry 'K' with N supported PAL device(s)` | target entry chosen |
 | `route 'R' skipped: PAL device D is not supported on sound card 'S' (pal.targets entry 'K')` | route not published |
@@ -779,13 +827,37 @@ PAL device ids: 3 speaker, 4 wired headset, 9 aux digital (DP), 10 HDMI.
 | 77 | Client leaves during a switch | switch takes 1.5 s, `pw-cat` stops 1 s after it began (`close-in-switch`) | the main loop answers within 23 ms (301 ms before the stop wait was skipped); the stream is closed in the background after the switch returns |
 | 78 | Two switches in a row | headphones plugged and removed 150 ms later during a 300 ms switch (`two-switches`) | two `set_device` calls, 3 -> 4 and 4 -> 3, the stream ends on the speaker; the main loop answers within 40 ms |
 | 79 | Route change during the start | `pal_stream_start` takes 1 s, headphones plugged 0.5 s after the client began (`switch-in-start`) | `set_device` is logged after `pal_stream_start returned`, before audio is written; the main loop is not held up |
-| 80 | Cork and uncork | `pw_stream_set_active(false)` for 2 s in the middle of a 6 s ramp, `PAL_STUB_START_MS=150` (`pause-resume.sh cork`) | the main loop answers within 28 ms; the stub gets open, start, stop, close twice; the ramp has one gap at the uncork (about the start time, 8192 frames), nothing repeated |
-| 81 | Five quick corks | 0.3 s corks, 1.2 s of play between (`cork-quick`) | the main loop answers within 41 ms; five opens and closes; five gaps of the start time each, nothing repeated |
-| 82 | Slow stop, quick uncork | `pal_stream_stop` takes 600 ms, uncork 0.3 s after the cork (`cork-slow`) | the main loop answers within 17 ms (645 ms before); the second stream is opened and started while the first one is still stopping; the log says `pal_stream_stop took 600 ms` |
+| 80 | Cork and uncork | `pw_stream_set_active(false)` for 2 s in the middle of a 4 s ramp on `pal_sink_ll`, `PAL_STUB_START_MS=150` (`pause-resume.sh cork`) | the main loop answers within 46 ms; the stub gets open, start, pause, resume, stop, close once; no gap, nothing repeated, no lag trim; `PAL stream paused after 40 ms`, `resumed after 0 ms` |
+| 81 | Five quick corks | 0.3 s corks, 1.2 s of play between (`cork-quick`) | the main loop answers within 29 ms; one open and one close, five pauses and five resumes; no gap, nothing repeated, no lag trim |
+| 82 | Slow stop, quick uncork | `PAL_STUB_STOP_MS=600`, uncork 0.3 s after the cork (`cork-slow`) | the main loop answers within 26 ms; the stream is paused and resumed, `pal_stream_stop` is not called until the end; no gap |
+| 83 | Slow PAL pause and resume | as 80 with `PAL_STUB_PAUSE_MS=300` and `PAL_STUB_RESUME_MS=300` | the main loop answers within 29 ms; `paused after 328 ms`, `resumed after 300 ms`; the audio that arrived meanwhile is trimmed by the lag rule (two trims, 39 ms and 296 ms), nothing repeated |
+| 84 | PAL pause fails | as 80 with `PAL_STUB_PAUSE_FAIL=1` | the stream is closed (`could not pause`, `closing the stream and not pausing it again`) and the uncork is a cold start: one gap of the start time (8192 frames), nothing repeated |
+| 85 | PAL resume fails | as 80 with `PAL_STUB_RESUME_FAIL=1` | the paused stream is closed, a new one is started: one gap of the start time, the main loop answers within 14 ms |
+| 86 | Suspend while paused | 1.5 s of play, 8 s corked (`cork-suspend`) | WirePlumber's suspend (about 5 s) closes the paused stream (`pauses=1 resumes=0`, no write into it); the uncork is a cold start with one gap of the start time |
+| 87 | Route change while paused | 1.5 s play, 3 s corked, headphones plugged 1 s into the cork (`cork-route`) | `pal_stream_set_device` (3 -> 4) is called after `pal_stream_resume`, not during the pause; no gap; the main loop answers within 17 ms |
+| 88 | Flush, deep buffer | `pw-cli send-command <pal_sink_db id> Flush '{}'` during a 5 s ramp (`flush-drain.sh flush-db`) | `flush: dropped N ms of queued audio, pal_stream_flush done`; the stub gets pause, flush, resume; the playback goes on, the dropped queue is the only hole in the ramp |
+| 89 | Flush, low latency | as 88 on `pal_sink_ll` (`flush-ll`) | the queue is dropped (`PAL does not flush this stream type`), no pause, flush or resume call reaches the stub |
+| 90 | Two Flush in a row | two Flush 64 ms apart on `pal_sink_db` (`flush-off`) | two pause, flush, resume runs; 29 ms and 4 ms dropped; the main loop answers within 18 ms |
+| 91 | Flush while corked | Flush 0.3 s into a cork of 1.5 s on `pal_sink_db` (`flush-paused`) | one pause, a flush, and the resume at the uncork; no gap; the stream is not resumed by the flush |
+| 92 | Slow flush | `PAL_STUB_PAUSE_MS`, `FLUSH_MS` and `RESUME_MS` 300 each (`flush-slow`) | the main loop answers within 22 ms; the audio that arrives during the 900 ms of PAL calls does not fit: 11 buffers dropped (ring full) and one lag trim of 642 ms, about 0.9 s of the ramp is skipped in all (`gaps.py` shows the wrap of the ramp as "repeated"), nothing is played twice |
+| 93 | Drain | `Drain` during a ramp on `pal_sink_ll` (`drain-ll`) | `drain: done after 20 ms` to `29 ms`: the writer plays out the queue up to the write position of the command, audio that keeps coming does not extend it; no gap, no PAL drain call for a PCM stream |
+| 94 | Drain while corked | Drain 0.3 s into a cork (`drain-paused`) | `drain: the stream is paused, nothing to play out`; only the cork's own pause and resume reach the stub |
+| 104 | PipeWire stops while the PAL start is running | `PAL_STUB_START_MS=2000`, a playback client, SIGTERM 0.6 s later (`destroy-in-helper.sh start`, regress step `dih-start`) | PipeWire exits after `pal_stream_start` returned (about 1.5 s after SIGTERM), then stop and close; no crash, no `still closing` error |
+| 105 | PipeWire stops while the device switch is running | `PAL_STUB_SET_DEVICE_MS=2000`, headphones plugged, SIGTERM 0.5 s later (`destroy-in-helper.sh switch`, regress step `dih-switch`) | PipeWire exits after `pal_stream_set_device` returned (about 2 s), then stop and close; no crash |
+| 106 | PipeWire stops while a pause is running | `PAL_STUB_PAUSE_MS=2000`, a client that corks after 1.5 s, SIGTERM 0.6 s later (`destroy-in-helper.sh pause`, regress step `dih-pause`) | PipeWire exits after `pal_stream_pause` returned, then stop and close while paused; no crash |
+| 107 | A route change during a Flush of the offload node | `offcat` (encoded mp3 client) on `pal_sink_speaker_compress`, a write that stalls 700 ms, the Flush node command and, 150 ms later, the headphones plugged (`offload-flush-route.sh pause`, regress step `ofr-pause`) | pause, flush, resume, then `pal_stream_set_device` to the headset (device 4) |
+| 108 | The same with `pal.pause = false` | as 107 with `pal.pause = false` in the node (`offload-flush-route.sh nopause`, regress step `ofr-nopause`): the flush only waits for the writes to stop, nothing is paused and no resume step follows | `pal_stream_set_device` to the headset after the flush. Before the change the switch stayed queued and was never applied (the control run with the previous module shows no `set_device` at all) |
+| 109 | A cork, a route change and the uncork before the control thread looks at the node | `cork-route-idle.sh tree`, regress step `cri-tree`: a test build holds the pause/resume thread back (`build-pctl-delay.sh`), the playback client corks, the headphones are plugged 1 s later and the client uncorks 1 s after that | the thread finds the node running and not paused, and applies the recorded switch: `pal_stream_set_device` to the headset. Control `cork-route-idle.sh head` (regress step `cri-head`, the previous module with the same delay): no `set_device`, the stream stays on the speaker while the card reports `headphones` |
 | 110 | A device with the jack's name that is not a jack | an input device `Headset Jack Decoy` without `EV_SW`, listed before the real `Headset Jack` (`jack-open.sh decoy`, regress step `jack-decoy`); headset plugged | the real jack is watched: `headphones` and `speaker+headphones` become available. Control `jack-open.sh decoy-ctl`: the same decoy that reports `EV_SW` is taken first and the real jack is never watched, `headphones` stay unavailable |
 | 111 | The input device of a jack goes away | DP0 plugged, then the last writer of its (read-only) FIFO closes, so poll reports POLLHUP (`jack-open.sh hup`, regress step `jack-hup`) | `jack 'DP0 Jack': error or hang-up`, `switches 0x2 -> 0x0`, `route 'dp': availability 2 -> 1`, devices 0 and 1 move to `speaker`, PAL gets `DEVICE_CONNECTION id=9 connected=0` |
 | 112 | A `pal.connection` route without a jack | the `dp` route without `jack` (`jack-open.sh noconn`, regress step `jack-noconn`) | `dp` is available at once, PAL gets `DEVICE_CONNECTION id=9 connected=1` when the card starts and `connected=0` when PipeWire stops |
 | 113 | The card fails to start after PAL was told | as 112 with a test build whose device creation fails (`stub-build/build-failinit.sh`, `jack-open.sh initfail`, regress step `jack-initfail`) | `can't create the device`, then `PAL device 9 disconnected`: PAL gets `connected=1` and `connected=0` |
+
+Tests 80 to 94 (pause, resume, flush and drain) ran on the stub only, with the helper scripts `pause-resume.sh` and `flush-drain.sh` and a stub that models the PAL stream mutex, the pause state and slow or failing calls. The probe in them asks the main loop every 50 ms with `pw-cli info 0`; its worst answer is 14 to 50 ms from run to run, also in runs where no command is sent. The compressed offload paths of these commands, a pause on the real DSP, and the sound itself have not been tried.
+
+Tests 104 to 106 ran on the stub only, with `pw-ref/testrun/destroy-in-helper.sh`. The race they cover (the destroy running between `pthread_create()` and the first instruction of a helper thread) is a few microseconds wide and was not reproduced; the tests show that the destroy waits for a helper thread that is inside a PAL call.
+
+Tests 107 and 108 ran on the stub only, with `offcat` (a client that hands the offload node buffers of bytes in the encoded mp3 format; the stub does not decode them) and `pw-ref/testrun/offload-flush-route.sh`. They reach the stub's pause, flush and resume and the plugin's switch logic, not a real compressed stream. Test 109 uses a test-only build in which the pause/resume thread sleeps before it looks at the node, so that the cork, the route change and the uncork all happen before it runs (`pw-ref/testrun/cork-route-idle.sh`).
 
 Tests 110 and 111 ran on the stub only. The `LD_PRELOAD` shim `stub-build/fakeinput.c` now also answers `EVIOCGBIT(0)` (every fake device reports `EV_SW`, unless the file `eventN.noswitch` exists) and can open a jack FIFO read-only (`eventN.hupmode`), so that the last writer closing gives POLLHUP. The script is `pw-ref/testrun/jack-open.sh`.
 
