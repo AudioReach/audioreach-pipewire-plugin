@@ -127,12 +127,16 @@ struct pw_pal_io;
  * call notes it here, so that the I/O thread can tell "PAL was busy with the
  * stream" from "the DSP does not take data".  Only used for decisions about
  * logging and for how long a failed call is retried, never for locking.
+ *
+ * It is part of struct pw_pal_io, the I/O thread's own struct: the thread and
+ * the closer thread that reaps it can outlive the node, and so can what the
+ * thread reads here.  All fields are read and written with __atomic_*.
  */
 struct pw_pal_ctl {
-    const char *volatile what;  /* the last control call: "pal_stream_start", ... */
-    volatile int         active;        /* control calls in progress */
-    volatile uint64_t    begin_ns;      /* when the latest run of them began (see PW_PAL_CTL_JOIN_MS) */
-    volatile uint64_t    end_ns;        /* when the last one returned */
+    const char *what;       /* the last control call: "pal_stream_start", ... */
+    int         active;     /* control calls in progress */
+    uint64_t    begin_ns;   /* when the latest run of them began (see PW_PAL_CTL_JOIN_MS) */
+    uint64_t    end_ns;     /* when the last one returned */
 };
 
 struct pw_userdata {
@@ -203,7 +207,6 @@ struct pw_userdata {
     bool switch_pending;
     uint32_t ctl_helpers;
     bool switcher_running;
-    struct pw_pal_ctl ctl;
     pal_device_id_t active_device_id[MAX_DEVICES];
     uint32_t active_no_of_devices;
 
@@ -499,6 +502,14 @@ static int pw_pal_apply_volume_locked(struct pw_userdata *udata, bool at_start);
  * thread consumes and a semaphore wakes it.  A source: the thread produces
  * and process() consumes; the thread needs no wake up, it waits in
  * pal_stream_read().
+ *
+ * Two kinds of field.  What one thread writes and another reads while the
+ * stream runs (running, failed, chunk, hold, parked, drain_req, drain_ack,
+ * and the active count of ctl) is accessed only with __atomic_*, never
+ * declared volatile; pw_pal_io_running(), pw_pal_io_failed() and
+ * pw_pal_io_chunk() are the loads.  The statistics (dropped, trimmed, slow,
+ * bytes, ...) are written by one thread only and read for a log line,
+ * after that thread has been joined (pw_pal_io_reap()): plain fields.
  */
 struct pw_pal_io {
     pthread_t       thread;
@@ -506,10 +517,10 @@ struct pw_pal_io {
     bool            capture;    /* a source: the thread reads from PAL */
     uint32_t        frame_size;
     uint32_t        rate;
-    volatile bool   running;    /* cleared to stop the thread */
-    volatile bool   failed;     /* sink: pal_stream_write() failed, process() closes the stream */
+    bool            running;    /* cleared to stop the thread */
+    bool            failed;     /* sink: pal_stream_write() failed, process() closes the stream */
     /* sink: size of the last buffer process() queued; source: size of a read */
-    volatile uint32_t chunk;
+    uint32_t        chunk;
     /*
      * sink: size of every PAL write, the buffer size of the stream type
      * (pw_stream_get_buffer_size()).  The writer waits for that much data and
@@ -530,7 +541,7 @@ struct pw_pal_io {
     uint64_t        bytes;      /* bytes handed to PAL, or read from it */
     uint64_t        max_ns;     /* longest single PAL call */
     /* start, stop and device switch of the same PAL stream, see struct pw_pal_ctl */
-    const struct pw_pal_ctl *ctl;
+    struct pw_pal_ctl ctl;
     uint32_t        held_up;    /* PAL calls that had to wait for one of them */
     uint32_t        retried;    /* failed PAL calls that were tried again because of one */
     uint64_t        held_ns;    /* when the last held-up call returned */
@@ -548,13 +559,28 @@ struct pw_pal_io {
      *   refs        owners of this struct: the stream, until the closer thread has
      *               joined the thread, and a control thread that waits for the writer
      */
-    volatile bool   hold;
-    volatile bool   parked;
-    volatile bool   drain_req;
-    volatile uint32_t drain_ack;
+    bool            hold;
+    bool            parked;
+    bool            drain_req;
+    uint32_t        drain_ack;
     int             refs;
     uint64_t        flushed;    /* bytes a Flush command dropped from the queue */
 };
+
+static inline bool pw_pal_io_running(const struct pw_pal_io *w)
+{
+    return __atomic_load_n(&w->running, __ATOMIC_SEQ_CST);
+}
+
+static inline bool pw_pal_io_failed(const struct pw_pal_io *w)
+{
+    return __atomic_load_n(&w->failed, __ATOMIC_SEQ_CST);
+}
+
+static inline uint32_t pw_pal_io_chunk(const struct pw_pal_io *w)
+{
+    return __atomic_load_n(&w->chunk, __ATOMIC_SEQ_CST);
+}
 
 /* room of the ring, in frames: about 0.7 s at 48 kHz, far more than ever queued */
 #define PW_PAL_IO_RING_FRAMES 32768
@@ -603,18 +629,32 @@ static void pw_pal_io_thread_init(const char *name)
 /* control calls that follow each other within this long hold the I/O thread up as one */
 #define PW_PAL_CTL_JOIN_MS 50
 
-static void pw_pal_ctl_begin(struct pw_pal_ctl *c, const char *what)
+/*
+ * A control call is noted in the I/O struct of the stream it is for.  w is NULL when the stream has none (a
+ * compressed offload stream, a capture stream that is not started yet): nothing is then held up by it.  The caller
+ * holds a reference to w (pw_pal_io_get_locked()) until pw_pal_ctl_end().
+ */
+static void pw_pal_ctl_begin(struct pw_pal_io *w, const char *what)
 {
+    struct pw_pal_ctl *c;
     const uint64_t now = pw_pal_now_ns();
 
-    c->what = what;
+    if (w == NULL)
+        return;
+    c = &w->ctl;
+    __atomic_store_n(&c->what, what, __ATOMIC_RELAXED);
     if (__atomic_fetch_add(&c->active, 1, __ATOMIC_SEQ_CST) == 0 &&
         now - __atomic_load_n(&c->end_ns, __ATOMIC_RELAXED) > (uint64_t)PW_PAL_CTL_JOIN_MS * 1000000ull)
         __atomic_store_n(&c->begin_ns, now, __ATOMIC_RELAXED);
 }
 
-static void pw_pal_ctl_end(struct pw_pal_ctl *c)
+static void pw_pal_ctl_end(struct pw_pal_io *w)
 {
+    struct pw_pal_ctl *c;
+
+    if (w == NULL)
+        return;
+    c = &w->ctl;
     __atomic_store_n(&c->end_ns, pw_pal_now_ns(), __ATOMIC_RELAXED);
     __atomic_sub_fetch(&c->active, 1, __ATOMIC_SEQ_CST);
 }
@@ -627,31 +667,29 @@ static void pw_pal_ctl_end(struct pw_pal_ctl *c)
 static uint32_t pw_pal_io_held_up(const struct pw_pal_io *w, uint64_t t0, uint64_t t1,
         const char **what)
 {
-    const struct pw_pal_ctl *c = w->ctl;
+    const struct pw_pal_ctl *c = &w->ctl;
     uint64_t b, e;
 
-    if (c == NULL)
-        return 0;
     b = __atomic_load_n(&c->begin_ns, __ATOMIC_RELAXED);
     e = __atomic_load_n(&c->active, __ATOMIC_SEQ_CST) > 0 ? t1 :
         __atomic_load_n(&c->end_ns, __ATOMIC_RELAXED);
     if (b == 0 || e < t0 || b > t1)
         return 0;
-    *what = c->what;
+    *what = __atomic_load_n(&c->what, __ATOMIC_RELAXED);
     return (uint32_t)((SPA_MIN(e, t1) - SPA_MAX(b, t0)) / 1000000ull);
 }
 
 /* did a control call run in the PW_PAL_IO_CTL_GRACE_MS before `now`, or is one running? */
 static bool pw_pal_io_ctl_recent(const struct pw_pal_io *w, uint64_t now, const char **what)
 {
-    const struct pw_pal_ctl *c = w->ctl;
+    const struct pw_pal_ctl *c = &w->ctl;
 
-    if (c == NULL || __atomic_load_n(&c->begin_ns, __ATOMIC_RELAXED) == 0)
+    if (__atomic_load_n(&c->begin_ns, __ATOMIC_RELAXED) == 0)
         return false;
     if (__atomic_load_n(&c->active, __ATOMIC_SEQ_CST) == 0 &&
         now > __atomic_load_n(&c->end_ns, __ATOMIC_RELAXED) + (uint64_t)PW_PAL_IO_CTL_GRACE_MS * 1000000ull)
         return false;
-    *what = c->what;
+    *what = __atomic_load_n(&c->what, __ATOMIC_RELAXED);
     return true;
 }
 
@@ -668,7 +706,7 @@ static bool pw_pal_io_ctl_recent(const struct pw_pal_io *w, uint64_t now, const 
 
 static void pw_pal_io_yield_to_ctl(const struct pw_pal_io *w)
 {
-    if (w->ctl != NULL && __atomic_load_n(&w->ctl->active, __ATOMIC_SEQ_CST) > 0)
+    if (__atomic_load_n(&w->ctl.active, __ATOMIC_SEQ_CST) > 0)
         usleep(PW_PAL_IO_CTL_YIELD_US);
 }
 
@@ -743,7 +781,7 @@ static uint32_t pw_pal_writer_lag(struct pw_pal_io *w, struct pw_pal_lag *lag,
         uint32_t queued, uint32_t n, uint64_t now_ns)
 {
     const uint32_t fs = w->frame_size;
-    const uint64_t chunk_ns = (uint64_t)(w->chunk / fs) * 1000000000ull / w->rate;
+    const uint64_t chunk_ns = (uint64_t)(pw_pal_io_chunk(w) / fs) * 1000000000ull / w->rate;
     const uint64_t window_ns = SPA_MAX((uint64_t)PW_PAL_IO_LAG_WINDOW_MS * 1000000ull, 2 * chunk_ns);
     uint32_t skip = 0, limit;
 
@@ -811,7 +849,7 @@ static int pw_pal_writer_write(struct pw_pal_io *w, const uint8_t *data, uint32_
              * such a control call, or when it does not pass, the stream is
              * closed and opened again by the next buffer.
              */
-            if (w->running && pw_pal_io_ctl_recent(w, t1, &what) &&
+            if (pw_pal_io_running(w) && pw_pal_io_ctl_recent(w, t1, &what) &&
                 t1 - (first_err_ns ? first_err_ns : t1) < (uint64_t)PW_PAL_IO_CTL_RETRY_MS * 1000000ull) {
                 if (first_err_ns == 0) {
                     first_err_ns = t1;
@@ -823,14 +861,14 @@ static int pw_pal_writer_write(struct pw_pal_io *w, const uint8_t *data, uint32_
                 continue;
             }
             pw_log_error("pal_stream_write failed: %d", rc);
-            w->failed = true;
+            __atomic_store_n(&w->failed, true, __ATOMIC_SEQ_CST);
             return rc;
         }
         if (rc == 0) {
             /* PAL took nothing: give it a moment, but not for ever */
             if (++empty > 1000) {
                 pw_log_error("pal_stream_write takes no data");
-                w->failed = true;
+                __atomic_store_n(&w->failed, true, __ATOMIC_SEQ_CST);
                 return -EIO;
             }
             usleep(1000);
@@ -884,7 +922,7 @@ static void pw_pal_writer_flush(struct pw_pal_io *w, uint8_t *tmp, uint64_t *las
                         (uint32_t)((uint64_t)(queued / fs) * 1000 / w->rate));
             break;
         }
-        n = w->period ? w->period : SPA_MAX(w->chunk, fs);
+        n = w->period ? w->period : SPA_MAX(pw_pal_io_chunk(w), fs);
         take = SPA_MIN((uint32_t)queued - (uint32_t)queued % fs, n);
         spa_ringbuffer_read_data(&w->rb, w->buf, w->size, ridx & (w->size - 1), tmp, take);
         spa_ringbuffer_read_update(&w->rb, ridx + take);
@@ -913,14 +951,14 @@ static void *pw_pal_writer_thread(void *arg)
     tmp = malloc(w->size);
     if (!tmp) {
         pw_log_error("writer thread: malloc failed");
-        w->failed = true;
+        __atomic_store_n(&w->failed, true, __ATOMIC_SEQ_CST);
         goto out;
     }
     pw_log_info("playback writer thread started, ring %u bytes (%u frames), PAL writes of %u bytes (%u frames, %u ms)",
                 w->size, w->size / fs, w->period, w->period / fs,
                 (uint32_t)((uint64_t)(w->period / fs) * 1000 / w->rate));
 
-    while (w->running) {
+    while (pw_pal_io_running(w)) {
         struct timespec ts;
 
         /* woken by process() for every buffer; the timeout only bounds a missed stop */
@@ -932,7 +970,7 @@ static void *pw_pal_writer_thread(void *arg)
         }
         sem_timedwait(&w->sem, &ts);
 
-        while (w->running) {
+        while (pw_pal_io_running(w)) {
             uint32_t ridx, n, skip;
             int32_t filled;
 
@@ -950,13 +988,13 @@ static void *pw_pal_writer_thread(void *arg)
                 __atomic_store_n(&w->parked, true, __ATOMIC_SEQ_CST);
                 break;
             }
-            if (w->drain_req) {
+            if (__atomic_load_n(&w->drain_req, __ATOMIC_SEQ_CST)) {
                 /* a Drain command: play out what is queued now, also the rest that is shorter than a PAL write */
                 uint32_t upto;
 
                 spa_ringbuffer_get_write_index(&w->rb, &upto);
                 pw_pal_writer_flush(w, tmp, &last_warn_ns, &upto);
-                w->drain_req = false;
+                __atomic_store_n(&w->drain_req, false, __ATOMIC_SEQ_CST);
                 __atomic_add_fetch(&w->drain_ack, 1, __ATOMIC_SEQ_CST);
                 continue;
             }
@@ -965,7 +1003,7 @@ static void *pw_pal_writer_thread(void *arg)
             if (filled < 0)
                 filled = 0;
             /* what PAL gets in one write: the buffer size of the stream type, else what process() queued */
-            n = w->period ? w->period : SPA_MAX(w->chunk, fs);
+            n = w->period ? w->period : SPA_MAX(pw_pal_io_chunk(w), fs);
 
             skip = pw_pal_writer_lag(w, &lag, (uint32_t)filled, n, pw_pal_now_ns());
             if (skip) {
@@ -1031,15 +1069,15 @@ static void *pw_pal_reader_thread(void *arg)
 
     pw_pal_io_thread_init("pal-reader");
 
-    tmp = calloc(1, w->chunk);
+    tmp = calloc(1, pw_pal_io_chunk(w));
     if (!tmp) {
         pw_log_error("reader thread: malloc failed");
-        w->failed = true;
+        __atomic_store_n(&w->failed, true, __ATOMIC_SEQ_CST);
         goto out;
     }
-    pw_log_info("capture reader thread started, ring %u bytes, %u bytes per read", w->size, w->chunk);
+    pw_log_info("capture reader thread started, ring %u bytes, %u bytes per read", w->size, pw_pal_io_chunk(w));
 
-    while (w->running) {
+    while (pw_pal_io_running(w)) {
         struct pal_buffer pal_buf;
         uint64_t t0, t1;
         uint32_t widx, n;
@@ -1048,7 +1086,7 @@ static void *pw_pal_reader_thread(void *arg)
 
         memset(&pal_buf, 0, sizeof(pal_buf));
         pal_buf.buffer = tmp;
-        pal_buf.size = w->chunk;
+        pal_buf.size = pw_pal_io_chunk(w);
         t0 = pw_pal_now_ns();
         rc = pal_stream_read(w->handle, &pal_buf);
         t1 = pw_pal_now_ns();
@@ -1070,7 +1108,7 @@ static void *pw_pal_reader_thread(void *arg)
             usleep(5000);
             continue;
         }
-        n = SPA_MIN((uint32_t)rc, w->chunk);
+        n = SPA_MIN((uint32_t)rc, pw_pal_io_chunk(w));
         n -= n % fs;
         if (n == 0) {
             usleep(1000);
@@ -1136,18 +1174,17 @@ static int pw_pal_io_start(struct pw_userdata *udata)
                    &udata->stream_attributes->out_media_config;
     w->size = sz;
     w->handle = udata->stream_handle;
-    w->ctl = &udata->ctl;
     w->capture = capture;
     w->frame_size = udata->frame_size;
     w->rate = mc->sample_rate ? mc->sample_rate : 48000;
     if (capture)
-        w->chunk = udata->source_buf_size;
+        __atomic_store_n(&w->chunk, udata->source_buf_size, __ATOMIC_SEQ_CST);
     else if (udata->sink_buf_size >= udata->frame_size && udata->sink_buf_size <= sz / 8)
         w->period = udata->sink_buf_size - udata->sink_buf_size % udata->frame_size;
     spa_ringbuffer_init(&w->rb);
     sem_init(&w->sem, 0, 0);
     w->refs = 1;
-    w->running = true;
+    __atomic_store_n(&w->running, true, __ATOMIC_SEQ_CST);
     __sync_synchronize();
     if (pthread_create(&w->thread, NULL, capture ? pw_pal_reader_thread : pw_pal_writer_thread, w) != 0) {
         sem_destroy(&w->sem);
@@ -1172,6 +1209,16 @@ static void pw_pal_io_unref(struct pw_pal_io *w)
         free(w->buf);
         free(w);
     }
+}
+
+/* caller holds stream_lock: the I/O struct of the open stream with a reference taken, or NULL */
+static struct pw_pal_io *pw_pal_io_get_locked(struct pw_userdata *udata)
+{
+    struct pw_pal_io *w = udata->io;
+
+    if (w != NULL)
+        __atomic_add_fetch(&w->refs, 1, __ATOMIC_SEQ_CST);
+    return w;
 }
 
 /* the thread has returned or is about to: join it, report, release the stream's reference */
@@ -1202,7 +1249,7 @@ static void pw_pal_io_reap(struct pw_pal_io *w)
  */
 static void pw_pal_io_request_stop(struct pw_pal_io *w)
 {
-    w->running = false;
+    __atomic_store_n(&w->running, false, __ATOMIC_SEQ_CST);
     __sync_synchronize();
     sem_post(&w->sem);
 }
@@ -1414,7 +1461,7 @@ static bool pw_pal_writer_push(struct pw_pal_io *w, const void *data, uint32_t s
     }
     spa_ringbuffer_write_data(&w->rb, w->buf, w->size, widx & (w->size - 1), data, size);
     spa_ringbuffer_write_update(&w->rb, widx + size);
-    w->chunk = size;
+    __atomic_store_n(&w->chunk, size, __ATOMIC_SEQ_CST);
     sem_post(&w->sem);
     return true;
 }
@@ -1436,7 +1483,7 @@ static int pw_pal_writer_queue(struct pw_userdata *udata, const void *data, uint
     w = __atomic_load_n(&udata->io, __ATOMIC_SEQ_CST);
     if (w == NULL)
         res = PW_PAL_WQ_NONE;
-    else if (w->failed)
+    else if (pw_pal_io_failed(w))
         res = PW_PAL_WQ_FAILED;
     else if (pw_pal_writer_push(w, data, size))
         res = PW_PAL_WQ_OK;
@@ -1468,8 +1515,8 @@ static uint32_t pw_pal_reader_pop(struct pw_userdata *udata, void *data, uint32_
         uint32_t ridx, hi, keep;
         int32_t filled = spa_ringbuffer_get_read_index(&w->rb, &ridx);
 
-        hi = SPA_MIN(4 * w->chunk, w->size / 2);
-        keep = SPA_MIN(2 * w->chunk, w->size / 4);
+        hi = SPA_MIN(4 * pw_pal_io_chunk(w), w->size / 2);
+        keep = SPA_MIN(2 * pw_pal_io_chunk(w), w->size / 4);
         if (filled > (int32_t)hi) {
             uint32_t skip = (uint32_t)filled - keep;
 
@@ -1692,6 +1739,7 @@ static int pw_pal_switch_devices_locked(const struct pw_pal_helper_arg *a, bool 
     struct pw_userdata *udata = a->udata;
     struct pal_device devs[MAX_DEVICES];
     pal_device_id_t ids[MAX_DEVICES];
+    struct pw_pal_io *w;
     uint32_t n, i;
     int rc;
 
@@ -1712,11 +1760,14 @@ static int pw_pal_switch_devices_locked(const struct pw_pal_helper_arg *a, bool 
                 udata->stream_props ? pw_properties_get(udata->stream_props, PW_KEY_NODE_NAME) : "",
                 n, udata->active_device_id[0], ids[0]);
         udata->ctl_helpers++;
+        w = pw_pal_io_get_locked(udata);
         pthread_mutex_unlock(&udata->stream_lock);
 
-        pw_pal_ctl_begin(&udata->ctl, "pal_stream_set_device");
+        pw_pal_ctl_begin(w, "pal_stream_set_device");
         rc = pal_stream_set_device(a->handle, n, devs);
-        pw_pal_ctl_end(&udata->ctl);
+        pw_pal_ctl_end(w);
+        if (w != NULL)
+            pw_pal_io_unref(w);
 
         pthread_mutex_lock(&udata->stream_lock);
         if (!pw_pal_helper_current(a)) {
@@ -1765,16 +1816,6 @@ static int pw_pal_switch_devices_locked(const struct pw_pal_helper_arg *a, bool 
 
 enum { PW_PAL_PCTL_PAUSE, PW_PAL_PCTL_RESUME, PW_PAL_PCTL_FLUSH, PW_PAL_PCTL_DRAIN, PW_PAL_PCTL_SWITCH };
 
-/* caller holds stream_lock: the writer of the open stream with a reference taken, or NULL */
-static struct pw_pal_io *pw_pal_io_get_locked(struct pw_userdata *udata)
-{
-    struct pw_pal_io *w = udata->io;
-
-    if (w != NULL)
-        __atomic_add_fetch(&w->refs, 1, __ATOMIC_SEQ_CST);
-    return w;
-}
-
 /* the writer comes to rest between PAL writes; false if it does not within `ms` or is not running */
 static bool pw_pal_io_park(struct pw_pal_io *w, uint32_t ms)
 {
@@ -1783,12 +1824,12 @@ static bool pw_pal_io_park(struct pw_pal_io *w, uint32_t ms)
     __atomic_store_n(&w->hold, true, __ATOMIC_SEQ_CST);
     sem_post(&w->sem);
     while (!__atomic_load_n(&w->parked, __ATOMIC_SEQ_CST)) {
-        if (!w->running || w->failed || pw_pal_now_ns() > deadline)
+        if (!pw_pal_io_running(w) || pw_pal_io_failed(w) || pw_pal_now_ns() > deadline)
             return false;
         usleep(500);
     }
     /* a stream that is being closed is not to be paused: its handle goes away behind the closer thread */
-    return w->running && !w->failed;
+    return pw_pal_io_running(w) && !pw_pal_io_failed(w);
 }
 
 static void pw_pal_io_unpark(struct pw_pal_io *w)
@@ -1807,10 +1848,10 @@ static bool pw_pal_io_drain(struct pw_pal_io *w)
     const uint64_t deadline = pw_pal_now_ns() + (uint64_t)(PW_PAL_IO_DRAIN_MAX_MS + 500) * 1000000ull;
     const uint32_t ack0 = __atomic_load_n(&w->drain_ack, __ATOMIC_SEQ_CST);
 
-    w->drain_req = true;
+    __atomic_store_n(&w->drain_req, true, __ATOMIC_SEQ_CST);
     sem_post(&w->sem);
     while (__atomic_load_n(&w->drain_ack, __ATOMIC_SEQ_CST) == ack0) {
-        if (!w->running || w->failed || pw_pal_now_ns() > deadline)
+        if (!pw_pal_io_running(w) || pw_pal_io_failed(w) || pw_pal_now_ns() > deadline)
             return false;
         usleep(500);
     }
@@ -1896,9 +1937,9 @@ static int pw_pal_pctl_pause_locked(const struct pw_pal_helper_arg *a, bool *gon
         pw_log_warn("%s: the PAL writes did not stop for the pause", pw_pal_node_name(udata));
         rc = -ETIMEDOUT;
     } else {
-        pw_pal_ctl_begin(&udata->ctl, "pal_stream_pause");
+        pw_pal_ctl_begin(w, "pal_stream_pause");
         rc = pal_stream_pause(a->handle);
-        pw_pal_ctl_end(&udata->ctl);
+        pw_pal_ctl_end(w);
     }
 
     pthread_mutex_lock(&udata->stream_lock);
@@ -1934,9 +1975,9 @@ static int pw_pal_pctl_resume_locked(const struct pw_pal_helper_arg *a, bool *go
     udata->ctl_helpers++;
     pthread_mutex_unlock(&udata->stream_lock);
 
-    pw_pal_ctl_begin(&udata->ctl, "pal_stream_resume");
+    pw_pal_ctl_begin(w, "pal_stream_resume");
     rc = pal_stream_resume(a->handle);
-    pw_pal_ctl_end(&udata->ctl);
+    pw_pal_ctl_end(w);
 
     pthread_mutex_lock(&udata->stream_lock);
     if (w != NULL && (rc != 0 || !pw_pal_helper_current(a)))
@@ -1998,15 +2039,15 @@ static int pw_pal_pctl_flush_locked(const struct pw_pal_helper_arg *a, bool *gon
             dropped = pw_pal_io_discard(w);
         if (pal_flush) {
             if (!was_paused) {
-                pw_pal_ctl_begin(&udata->ctl, "pal_stream_pause");
+                pw_pal_ctl_begin(w, "pal_stream_pause");
                 rc = pal_stream_pause(a->handle);
-                pw_pal_ctl_end(&udata->ctl);
+                pw_pal_ctl_end(w);
                 paused_here = rc == 0;
             }
             if (rc == 0) {
-                pw_pal_ctl_begin(&udata->ctl, "pal_stream_flush");
+                pw_pal_ctl_begin(w, "pal_stream_flush");
                 frc = pal_stream_flush(a->handle);
-                pw_pal_ctl_end(&udata->ctl);
+                pw_pal_ctl_end(w);
             }
         }
     }
@@ -2077,9 +2118,9 @@ static int pw_pal_pctl_drain_locked(const struct pw_pal_helper_arg *a, bool *gon
         if (!pw_pal_io_drain(w))
             rc = -ETIMEDOUT;
     } else {
-        pw_pal_ctl_begin(&udata->ctl, "pal_stream_drain");
+        pw_pal_ctl_begin(w, "pal_stream_drain");
         rc = pal_stream_drain(a->handle, PAL_DRAIN_PARTIAL);
-        pw_pal_ctl_end(&udata->ctl);
+        pw_pal_ctl_end(w);
     }
 
     pthread_mutex_lock(&udata->stream_lock);
@@ -2292,14 +2333,17 @@ static void *pw_pal_starter_thread(void *arg)
     struct pw_userdata *udata = a->udata;
     pal_device_id_t reset_ids[MAX_DEVICES];
     uint32_t reset_n = 0;
+    struct pw_pal_io *io = NULL;
     uint64_t t_start;
     bool current, gone;
     int rc;
 
     pthread_mutex_lock(&udata->stream_lock);
     current = pw_pal_helper_current(a);
-    if (current)
+    if (current) {
         udata->ctl_helpers++;
+        io = pw_pal_io_get_locked(udata);
+    }
     pthread_mutex_unlock(&udata->stream_lock);
     if (!current) {
         pw_log_info("starter thread: the stream was closed before it could be started");
@@ -2309,13 +2353,17 @@ static void *pw_pal_starter_thread(void *arg)
     if (!pw_pal_wait_closers(udata, a)) {
         /* forget_stream_locked() reset ctl_helpers with the stream */
         pw_log_info("starter thread: the stream was closed while it waited to start");
+        if (io != NULL)
+            pw_pal_io_unref(io);
         goto out;
     }
     pw_log_info("starter thread: calling pal_stream_start");
     t_start = pw_pal_now_ns();
-    pw_pal_ctl_begin(&udata->ctl, "pal_stream_start");
+    pw_pal_ctl_begin(io, "pal_stream_start");
     rc = pal_stream_start(a->handle);
-    pw_pal_ctl_end(&udata->ctl);
+    pw_pal_ctl_end(io);
+    if (io != NULL)
+        pw_pal_io_unref(io);
     if (rc == 0)
         pw_log_info("starter thread: pal_stream_start returned after %u ms",
                     (uint32_t)((pw_pal_now_ns() - t_start) / 1000000ull));
