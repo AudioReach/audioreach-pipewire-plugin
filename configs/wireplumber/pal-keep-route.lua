@@ -1,4 +1,4 @@
--- WirePlumber policy hook for the AudioReach PAL card (opt-in).
+-- WirePlumber policy hook for the AudioReach PAL card.
 --
 -- Stock WirePlumber (device/select-routes.lua) reacts to a change in the
 -- availability of *any* route of the card by choosing a new best route for
