@@ -13,17 +13,12 @@
 #include <PalDefs.h>
 
 /*
- * Which PAL devices a target supports.
- *
- * PAL names its per-target files after the ALSA sound card: a card called
- * "<target>-<form factor>-<variant>-snd-card" selects
+ * Which PAL devices a target supports.  PAL names its per-target files after the ALSA
+ * sound card: "<target>-<form factor>-<variant>-snd-card" selects
  * resourcemanager_<target>_<form factor>_<variant>.xml, and falls back to
- * resourcemanager_<target>_<form factor>.xml.  The same two keys are used here
- * to pick an entry from the "pal.targets" section of the PipeWire
- * configuration (configs/pw-pal-targets.conf).
- *
- * The card publishes only the routes whose PAL devices are all listed in
- * the entry.
+ * resourcemanager_<target>_<form factor>.xml.  The same two keys pick an entry from
+ * the "pal.targets" section (configs/pw-pal-targets.conf).  The card publishes only
+ * the routes whose PAL devices are all listed in the entry.
  */
 
 /* Same limit as PAL's XML_PATH_EXTN_MAX_SIZE */
@@ -60,13 +55,11 @@ void pw_pal_target_keys(const char *sound_card, char *key, char *key_wo_variant,
 int pw_pal_target_read_sound_card(const char *asound_dir, char *name, size_t size);
 
 /*
- * Choose the entry for the sound card from the "pal.targets" sections of the
- * configuration.  'sound_card' is used as it is when it is not NULL (to
- * override ALSA), otherwise the name is read from /proc/asound.
- *
- * Returns 0 and leaves t->filter false when nothing restricts the card: no
- * "pal.targets" section, or no entry for this sound card.  Returns a negative
- * errno when the entry that matches is malformed.
+ * Choose the entry for the sound card from the "pal.targets" sections.  'sound_card'
+ * is used as it is when not NULL (to override ALSA), otherwise the name is read from
+ * /proc/asound.  Returns 0 and leaves t->filter false when nothing restricts the card
+ * (no section, or no entry for this sound card); a negative errno when the entry that
+ * matches is malformed.
  */
 int pw_pal_target_load(struct pw_context *context, const char *sound_card,
 		struct pw_pal_target *t);

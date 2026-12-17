@@ -3,23 +3,18 @@
  */
 
 /*
- * PAL card: an in-process SPA device that publishes the PAL endpoints as
- * standard Profile/Route parameters.
+ * PAL card: an in-process SPA device that publishes the PAL endpoints as standard
+ * Profile/Route parameters.  The card has a single profile and every PAL node is one
+ * logical device of it (card.profile.device).  Every route is a port (Speaker,
+ * Headphones, HDMI, ...) listing the logical devices it can serve and the PAL device
+ * ids behind it.
  *
- *  - The card has a single profile.  Every PAL node (one per PAL stream type)
- *    is one logical device of that profile, identified by card.profile.device.
- *  - Every route is a port (Speaker, Headphones, HDMI, ...).  It lists the
- *    logical devices it can serve and the PAL device ids behind it.
- *  - Jack detection only changes the availability of a route.  Picking the
- *    route is up to the session manager (or any client calling
- *    set_param(Route)).  The card itself only moves a device away from a
- *    route that has just become unavailable.
- *  - Moving a device to another route calls back into the PAL node, which
- *    redirects the open PAL stream with pal_stream_set_device().  The
- *    PipeWire node and its links are not touched, so streams survive.
- *
- * All entry points run on the main loop; the PAL node serialises against its
- * own threads.
+ * Jack detection only changes the availability of a route.  Picking the route is up
+ * to the session manager or a client calling set_param(Route); the card itself only
+ * moves a device away from a route that has just become unavailable.  A route change
+ * calls back into the PAL node, which redirects the open stream with
+ * pal_stream_set_device(); the node and its links are not touched.  All entry points
+ * run on the main loop; the PAL node serialises against its own threads.
  */
 
 #include <string.h>
@@ -773,25 +768,18 @@ static int device_set_route(struct card *card, uint32_t device, uint32_t index,
 }
 
 /*
- * A route that a user chose for one device is chosen for every other device
- * of the same direction that the route can serve: playing on the speaker
- * means every sink plays on the speaker, whichever node was addressed.  A
- * device the route cannot serve (the compress sink has no DisplayPort, for
- * instance) stays where it is.
+ * A route chosen for one device is chosen for every other device of the same
+ * direction that the route can serve (a device it cannot serve, like the compress
+ * sink for DisplayPort, stays).  Done when the request moves the device it addresses,
+ * or asks to keep the choice (save = true: pactl, the desktop mixers).  A request that
+ * leaves its device where it is must not move the others: the session manager names
+ * a route for every device after a jack event, and a device that cannot use the route
+ * just chosen for the others would drag them back to its own.  wpctl set-route sends
+ * no save, so it only synchronises when its node changes.
  *
- * It is done when the request moves the device it addresses, or when it asks
- * for the choice to be kept (save = true: pactl, the desktop mixers).  A
- * request that leaves its device where it is must not move the others: the
- * session manager names a route for every device after a jack event, and a
- * device that cannot use the route it just chose for the others (the
- * compress sink after DisplayPort was plugged) would otherwise drag them
- * back to its own.  wpctl set-route sends no save, so it only synchronises
- * when the node it names changes.
- *
- * The devices are moved one by one and each one is handled on its own: a PAL
- * failure leaves that device on its previous route, which is logged, and the
- * others still follow.  Volume and mute belong to the node that was
- * addressed and are not copied.
+ * Devices are moved one by one; a PAL failure leaves that device on its previous
+ * route (logged) and the others still follow.  Volume and mute belong to the node
+ * that was addressed and are not copied.
  */
 static void card_follow_route(struct card *card, uint32_t origin, uint32_t index,
 		bool save)
@@ -1407,13 +1395,10 @@ int pw_pal_card_module_init(struct pw_impl_module *module,
 	spa_list_for_each(j, &card->jacks, link) {
 		if (jack_start(j) < 0) {
 			/*
-			 * No input device reports this jack, so its state is
-			 * unknown.  A route that only uses the jack to see the
-			 * plug is then taken as always there: a board can have the
-			 * connector and no detection for it, and the route would
-			 * stay unavailable forever.  A route that tells PAL about
-			 * the connection needs the plug event, so it stays
-			 * unavailable.
+			 * No input device reports this jack, so its state is unknown.  A route that only
+			 * uses the jack to see the plug is taken as always there (a board can have the
+			 * connector and no detection for it); a route that tells PAL about the connection
+			 * needs the plug event, so it stays unavailable.
 			 */
 			pw_log_warn("jack '%s' not found: no plug detection for it", j->name);
 			for (i = 0; i < card->n_routes; i++) {

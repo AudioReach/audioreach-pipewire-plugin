@@ -119,18 +119,12 @@ struct sva_runtime {
 struct pw_pal_io;
 
 /*
- * pal_stream_start(), pal_stream_stop() and pal_stream_set_device() take the
- * mutex of the PAL stream that pal_stream_write() and pal_stream_read() hold
- * for the whole of their wait for the DSP.  Each waits for the other: a start
- * or a device switch holds up the I/O thread, and a write in flight holds up
- * the start, the stop and the switch.  The thread that makes such a control
- * call notes it here, so that the I/O thread can tell "PAL was busy with the
- * stream" from "the DSP does not take data".  Only used for decisions about
- * logging and for how long a failed call is retried, never for locking.
- *
- * It is part of struct pw_pal_io, the I/O thread's own struct: the thread and
- * the closer thread that reaps it can outlive the node, and so can what the
- * thread reads here.  All fields are read and written with __atomic_*.
+ * Set by a thread that is inside pal_stream_start(), _stop() or _set_device().
+ * They wait for the mutex that pal_stream_write() and _read() hold while they wait
+ * for the DSP.  The I/O thread uses this only to tell "PAL is busy with the
+ * stream" from "the DSP does not take data" (logging, how long a failed call is
+ * retried), never for locking.  Part of struct pw_pal_io, so it outlives the node;
+ * every access is __atomic_*.
  */
 struct pw_pal_ctl {
     const char *what;       /* the last control call: "pal_stream_start", ... */
@@ -160,13 +154,9 @@ struct pw_userdata {
     struct spa_audio_info format;
 
     /*
-     * A PCM node opens its PAL stream with the format the client
-     * negotiated (rate, channels, sample format), so that PipeWire's
-     * adapter has nothing to convert.  `info` is then only the preferred
-     * format.  A property in the node's configuration (audio.rate,
-     * audio.channels, audio.format) pins that field to the configured
-     * value, which is the behaviour before this existed.  Not used for
-     * Voice UI and compressed offload nodes.
+     * Open PAL with the format the client negotiated; `info` is then only the
+     * preferred one.  audio.rate, audio.channels and audio.format in the node
+     * properties pin a field.  Not used for Voice UI and compressed offload.
      */
     bool follow_format;
     bool pin_rate, pin_channels, pin_format;
@@ -183,24 +173,18 @@ struct pw_userdata {
     bool is_offload;
 
     /*
-     * Card routing.  The PAL stream type (stream_attributes) is fixed when
-     * the stream is opened; a route only ever changes the PAL devices.
-     *
-     * stream_lock serialises the PAL device switch against opening/closing
-     * the stream and against the starter thread.  It is never held across
-     * pal_stream_start().  Lock order: stream_lock, then nothing else.
-     *   pal_device_id/no_of_devices/pal_device  devices wanted by the route
-     *   active_device_id/active_no_of_devices   devices the PAL stream runs on
-     *   switch_pending  a switch that arrived while the playback starter
-     *                   thread was inside pal_stream_start(); it applies it
-     *   ctl_helpers     helper threads (the playback starter, the device
-     *                   switcher) of the open PAL stream that are inside a
-     *                   PAL control call without stream_lock.  Closing the
-     *                   stream then leaves the stop to a closer thread: the
-     *                   stop waits for that call, and the main loop must not.
+     * Card routing.  The stream type is fixed at open; a route only changes the PAL
+     * devices.  stream_lock serialises the device switch against open/close and the
+     * starter thread, and is never held across pal_stream_start().
+     *   pal_device_id, no_of_devices, pal_device   devices the route wants
+     *   active_device_id, active_no_of_devices     devices the stream runs on
+     *   switch_pending  a switch that came in while the starter was inside
+     *                   pal_stream_start(); the starter applies it
+     *   ctl_helpers     helper threads inside a PAL control call without stream_lock;
+     *                   while there is one, closing leaves the stop to a closer thread
      *   switcher_running  the device switcher thread exists
-     * Both belong to one open stream: pal_stream_open() resets them, and a
-     * helper of an earlier stream does not touch them (see pw_pal_helper_current()).
+     * The last two belong to one open stream: pal_stream_open() resets them and a
+     * helper of an earlier stream leaves them alone (pw_pal_helper_current()).
      */
     struct pw_pal_card_binding *card_binding;
     pthread_mutex_t stream_lock;
@@ -211,15 +195,10 @@ struct pw_userdata {
     uint32_t active_no_of_devices;
 
     /*
-     * Volume of a sink or source node.  Whatever sets it (a Props write on the node,
-     * or the volume of a Route of the card) is kept here, under stream_lock,
-     * for as long as the node lives.  It is sent to PAL when the stream
-     * has started and again whenever it changes while the stream runs.  Until
-     * something sets a volume nothing is sent and PAL keeps its own default.
-     *   vol_set     a volume or mute has been received
-     *   vol_master  Props 'volume'
-     *   vol_ch      Props 'channelVolumes', vol_n_ch values (0: none)
-     *   vol_mute    Props 'mute'
+     * Volume last set on the node (a Props write or the volume of a Route), kept under
+     * stream_lock for the node's life.  It is sent to PAL when the stream has started
+     * and on every change; until one is set PAL keeps its default.  vol_set: received;
+     * vol_master, vol_ch (vol_n_ch values), vol_mute: Props volume, channelVolumes, mute.
      */
     bool            vol_set;
     bool            vol_mute;
@@ -273,43 +252,30 @@ struct pw_userdata {
     bool            pal_inited;
 
     /*
-     * The thread of a PCM node that makes the blocking PAL calls: the writer
-     * of a sink (the compressed offload sink writes without blocking and keeps
-     * writing from process()) and the reader of a source.
-     *
-     * pal_stream_write() returns only when the DSP has taken the data and
-     * pal_stream_read() only when it has delivered some, and PAL holds the
-     * stream mutex for that long.  Called from process(), that wait happens on
-     * PipeWire's data loop, which every node of the same graph shares: two
-     * nodes on one data loop wait for each other, and the main loop waits for
-     * the data loop whenever it changes the graph.  So process() only copies
-     * between its buffer and a ring, and the thread does the PAL call.
-     * Set by pw_pal_stream_start(), taken away by close_pal_stream(), both under
-     * stream_lock; process() reads it without the lock.
+     * The thread of a PCM node that makes the blocking PAL calls: the writer of a sink
+     * (the compressed offload sink writes from process()) and the reader of a source.
+     * Called from process() they would block the data loop that every node of the graph
+     * shares, so process() only copies between its buffer and a ring.  Set by
+     * pw_pal_stream_start(), cleared by close_pal_stream(), both under stream_lock;
+     * process() reads it without the lock.
      */
     struct pw_pal_io *io;
     /* process() is between taking the io pointer and the end of the copy */
     volatile int    io_users;
 
     /*
-     * Pause, resume, flush and drain of the open PAL playback stream.  A node
-     * that leaves STREAMING (the client corks it, or its link goes idle) keeps
-     * its PAL stream open and pauses it, so that the next start is a resume and
-     * not a cold start.  WirePlumber suspends an idle node after a few seconds,
-     * which closes the stream as before.  The PAL calls are made by a control
-     * thread (pw_pal_pctl_thread()), never on the main loop or in process().
-     * All of it is under stream_lock and belongs to one open stream:
-     * pal_stream_open() and pw_pal_forget_stream_locked() reset it, except
-     * pause_enabled and no_pal_pause.
-     *   pause_enabled   node property pal.pause (default true)
-     *   no_pal_pause    a pause or resume failed once: this node closes the stream on pause
-     *   want_paused     the node is not STREAMING: the PAL stream should be paused
-     *   pal_paused      the PAL stream is paused
-     *   flush_req       a Flush command is to be done
-     *   drain_req       a Drain command is to be done
-     *   pctl_running    the control thread exists
-     * wr_users counts process() calls of a compressed offload node that are
-     * between deciding to call pal_stream_write() and its return.
+     * Pause, resume, flush and drain of the open playback stream, made by the control
+     * thread (pw_pal_pctl_thread()), never on the main loop or in process().  A node
+     * that leaves STREAMING keeps its stream open and paused, so that the next start is
+     * a resume.  All under stream_lock; pal_stream_open() and
+     * pw_pal_forget_stream_locked() reset it, except pause_enabled and no_pal_pause.
+     *   pause_enabled  node property pal.pause (default true)
+     *   no_pal_pause   a pause or resume failed once: this node closes on pause
+     *   want_paused, pal_paused  the wanted and the actual state
+     *   flush_req, drain_req     commands still to do
+     *   pctl_running   the control thread exists
+     *   wr_users       process() calls of an offload node between deciding to call
+     *                  pal_stream_write() and its return
      */
     bool            pause_enabled;
     bool            no_pal_pause;
@@ -490,26 +456,18 @@ static void sva_set_state(struct pw_userdata *udata, enum sva_state next_state);
 static void sva_emit_props_changed(struct pw_userdata *udata);
 static int pw_pal_apply_volume_locked(struct pw_userdata *udata, bool at_start);
 /*
- * The thread that makes the blocking PAL calls of a node: pal_stream_write()
- * for a sink, pal_stream_read() for a source.  See the comment at struct
- * pw_userdata, io, for why process() does not call them itself.
+ * The thread that makes the blocking PAL calls of a node (see struct pw_userdata,
+ * io).  Everything it uses lives in this struct so that it can outlive the stream:
+ * closing a stream that is stuck in a PAL call must not block the main loop
+ * (pw_pal_close_in_background()).
  *
- * Everything the thread uses lives in its own struct, so that it can outlive
- * the stream it was made for: closing a stream that is stuck inside a PAL
- * call must not block PipeWire's main loop (see pw_pal_close_in_background()).
- *
- * One producer and one consumer, no lock.  A sink: process() produces, the
- * thread consumes and a semaphore wakes it.  A source: the thread produces
- * and process() consumes; the thread needs no wake up, it waits in
+ * One producer and one consumer, no lock.  A sink: process() produces and a
+ * semaphore wakes the thread.  A source: the thread produces and waits in
  * pal_stream_read().
  *
- * Two kinds of field.  What one thread writes and another reads while the
- * stream runs (running, failed, chunk, hold, parked, drain_req, drain_ack,
- * and the active count of ctl) is accessed only with __atomic_*, never
- * declared volatile; pw_pal_io_running(), pw_pal_io_failed() and
- * pw_pal_io_chunk() are the loads.  The statistics (dropped, trimmed, slow,
- * bytes, ...) are written by one thread only and read for a log line,
- * after that thread has been joined (pw_pal_io_reap()): plain fields.
+ * What one thread writes and another reads while the stream runs (running, failed,
+ * chunk, hold, parked, drain_req, drain_ack, ctl.active) is accessed with __atomic_*
+ * only.  The statistics have one writer and are read after pw_pal_io_reap().
  */
 struct pw_pal_io {
     pthread_t       thread;
@@ -548,16 +506,15 @@ struct pw_pal_io {
     uint32_t        held_ms;    /* how long that call was held up */
     const char     *held_what;  /* by which control call */
     /*
-     * sink: pause, flush and drain, see pw_pal_pctl_thread().
-     *   hold        the writer starts no PAL write.  Set before the PAL stream is
-     *               paused: a write into a paused stream blocks in the driver with
-     *               PAL's stream mutex held, and the resume would wait behind it.
-     *               A stream that is closed while held does not play out its queue.
-     *   parked      the writer has seen hold and is in no PAL write
-     *   drain_req   play out the queue now (a Drain command); drain_ack counts the
-     *               times the writer did
-     *   refs        owners of this struct: the stream, until the closer thread has
-     *               joined the thread, and a control thread that waits for the writer
+     * sink pause, flush and drain, see pw_pal_pctl_thread().
+     *   hold       the writer starts no PAL write.  Set before the stream is paused:
+     *              a write into a paused stream blocks with PAL's mutex held and the
+     *              resume would wait behind it.  A stream closed while held does not
+     *              play out its queue.
+     *   parked     the writer has seen hold and is in no PAL write
+     *   drain_req  play out the queue now; drain_ack counts the times the writer did
+     *   refs       the stream, until the closer has joined the thread, and a control
+     *              thread that waits for the writer
      */
     bool            hold;
     bool            parked;
@@ -592,8 +549,8 @@ static inline uint32_t pw_pal_io_chunk(const struct pw_pal_io *w)
 /* shutdown waits at most this long for streams that are closing in the background */
 #define PW_PAL_CLOSER_WAIT_MS 20000
 /*
- * A PAL stream waits at most this long before pal_stream_start() for the streams that are closing on the same devices
- * (pw_pal_wait_closers()).  A close takes the stop (which waits for the stream's own start) and the close: about 60 to
+ * At most this long a PAL stream waits before pal_stream_start() for the streams that
+ * are closing on the same devices (pw_pal_wait_closers()); a close takes about 60 to
  * 120 ms for the deep buffer sink on the target.
  */
 #define PW_PAL_START_GATE_MS 500
@@ -694,13 +651,10 @@ static bool pw_pal_io_ctl_recent(const struct pw_pal_io *w, uint64_t now, const 
 }
 
 /*
- * PAL's stream mutex is not fair.  A start, stop or device switch that waits
- * for it can lose to the next read or write again and again, because the I/O
- * thread is back at the mutex within microseconds of letting go of it and
- * the waiter needs longer than that to wake up.  So while such a call is
- * waiting the I/O thread gives it a moment after each of its own calls: the
- * control call gets in, the I/O call that follows waits for it (the ring
- * queues the audio meanwhile) and nobody is starved.
+ * PAL's stream mutex is not fair: a start, stop or switch that waits for it can
+ * lose to the next read or write again and again, since the I/O thread is back at
+ * the mutex within microseconds.  So while a control call waits, the I/O thread
+ * sleeps this long after each of its own calls; the ring queues the audio meanwhile.
  */
 #define PW_PAL_IO_CTL_YIELD_US 1000
 
@@ -747,14 +701,10 @@ static void pw_pal_io_account(struct pw_pal_io *w, const char *call, uint32_t n,
 }
 
 /*
- * A sink's queue is empty most of the time: process() hands over a buffer of
- * the graph's size, the writer plays it out in PAL-sized pieces and waits for
- * the next one.  What stays queued for a whole window is not such a burst but a
- * lag: the DSP did not take data for a while, or its clock is slower than the
- * graph's.  Playing it all would keep the stream late for good, so the oldest
- * part is dropped and one PAL write stays.  A burst, however large (the first
- * buffers of a stream, a change of the graph's quantum), is played in full
- * because the queue is empty again before the window ends.
+ * A sink's queue is empty most of the time.  What stays queued for a whole window
+ * is a lag (the DSP stopped taking data, or its clock is slower than the graph's),
+ * and playing it would keep the stream late: the oldest part is dropped and one PAL
+ * write stays.  A burst, however large, is empty again before the window ends.
  */
 #define PW_PAL_IO_LAG_WINDOW_MS 100
 /*
@@ -893,14 +843,10 @@ static int pw_pal_writer_write(struct pw_pal_io *w, const uint8_t *data, uint32_
 }
 
 /*
- * The writer was asked to stop: play what is queued, as PAL writes, instead of
- * dropping it.  A rest shorter than one PAL write is filled up with silence, as
- * the PulseAudio plugin's sink does for its last buffer.  This is bounded:
- * a DSP that does not take the data must not hold the stream open.
- *
- * upto: the ring's write index to play up to, for a Drain command on a node
- * that goes on playing (what arrives after the request is not part of it); NULL
- * plays everything.
+ * The writer was asked to stop: play what is queued instead of dropping it, a rest
+ * shorter than one PAL write padded with silence.  Bounded, so that a DSP that takes
+ * no data cannot hold the stream open.  upto: the ring's write index to play up to,
+ * for a Drain on a node that goes on playing; NULL plays everything.
  */
 static void pw_pal_writer_flush(struct pw_pal_io *w, uint8_t *tmp, uint64_t *last_warn_ns,
         const uint32_t *upto)
@@ -1282,16 +1228,14 @@ struct pw_pal_closer_arg {
 };
 
 /*
- * The closer threads that have not finished, with the devices of their streams.  PAL streams of one device share the DSP
- * backend of it (the speaker's MI2S backend, for the low latency and the deep buffer sink alike): pal_stream_start() of a
- * new stream returned -ENODEV (-19) on the target when the stop or the close of the previous stream of the same device
- * ran at the same time.  The start waits for these, see pw_pal_wait_closers().  The open of a new stream of the same PAL
- * type and direction is deferred until they are gone, see pw_pal_start_deferred().
- *
- * pw_pal_start_waiters are the nodes with such a deferred open.  The closer that was the last of their PAL type and
- * direction signals their start_event (main loop) when it unlinks itself.  Both lists and the nodes' start_event,
- * start_waiting and start_next are guarded by pw_pal_closers_lock, so that a node cannot register after the closer it
- * waits for has looked, and a node that is destroyed is off the list before its event goes.
+ * The closer threads that have not finished, with the devices of their streams.
+ * Streams of one device share its DSP backend: pal_stream_start() returned -ENODEV
+ * (-19) on the target while the previous stream of the same device was being stopped
+ * or closed.  A start waits for these (pw_pal_wait_closers()); an open of the same
+ * PAL type and direction is deferred (pw_pal_start_deferred()).  The nodes with a
+ * deferred open are on pw_pal_start_waiters; the last closer of their type and
+ * direction signals their start_event.  Both lists and start_event, start_waiting
+ * and start_next are guarded by pw_pal_closers_lock.
  */
 static pthread_mutex_t pw_pal_closers_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct pw_pal_closer_arg *pw_pal_closers;
@@ -1392,19 +1336,14 @@ static void *pw_pal_closer_thread(void *arg)
 }
 
 /*
- * Stop and close a PAL stream behind the main loop's back.  Nothing of it may
- * be waited for there: the I/O thread (w, already asked to stop) plays out the
- * ring and can be inside pal_stream_write() or pal_stream_read() for as long as
- * the DSP wants, a helper thread can be inside pal_stream_start() or
- * pal_stream_set_device() with PAL's stream mutex, and pal_stream_stop() and
- * pal_stream_close() take time of their own.  The closer thread joins the
- * I/O thread first (w is NULL for a stream without one), then stops and closes.
- * The node can open a new PAL stream at once (the old one is a different
- * handle), but the new stream does not start before this closer is done when
- * both run on the same devices (pw_pal_wait_closers()), and it is not opened
- * before it when both are of the same PAL stream type and direction
- * (pw_pal_start_deferred()).  ids and n are the devices of the stream, type and
- * dir its PAL stream type and direction.
+ * Stop and close a PAL stream behind the main loop's back: the I/O thread (w,
+ * already asked to stop; NULL if the stream has none) can be inside a PAL call for as
+ * long as the DSP wants, a helper thread can hold PAL's mutex, and stop and close take
+ * time of their own.  The closer joins the I/O thread, then stops and closes.  The
+ * node can open a new stream at once; that one does not start before this closer is
+ * done on the same devices (pw_pal_wait_closers()) and is not opened before it when
+ * both have the same PAL type and direction (pw_pal_start_deferred()).  ids, n, type
+ * and dir are the devices, PAL stream type and direction of the stream.
  */
 static int pw_pal_close_in_background(struct pw_pal_io *w, pal_stream_handle_t *handle,
                                       const pal_device_id_t *ids, uint32_t n,
@@ -1494,14 +1433,10 @@ static int pw_pal_writer_queue(struct pw_userdata *udata, const void *data, uint
 }
 
 /*
- * process() of a source: take up to size bytes the reader thread has queued;
- * returns how many there were.  The reader may be closed and freed by the main
- * loop at any time, so this is guarded as pw_pal_writer_queue() is.
- *
- * The reader queues a period at a time, and process() takes about as much
- * each cycle.  A backlog of several periods means process() did not run for a
- * while; playing it would keep the stream late for good, so the old part is
- * dropped and the newest couple of periods are kept, as the writer does.
+ * process() of a source: take up to size bytes the reader has queued and return how
+ * many.  Guarded like pw_pal_writer_queue(), as the main loop may free the reader at
+ * any time.  A backlog of several periods means process() did not run for a while:
+ * the old part is dropped and the newest couple of periods are kept.
  */
 static uint32_t pw_pal_reader_pop(struct pw_userdata *udata, void *data, uint32_t size)
 {
@@ -1551,11 +1486,9 @@ static bool pw_pal_devices_equal(const pal_device_id_t *a, uint32_t na,
 }
 
 /*
- * Redirect the open PAL stream to the devices a route asked for.
- * Only the devices change: the stream type and attributes stay as they were
- * when the stream was opened.  Called with stream_lock held, on a stream that
- * has been started.  On failure the wanted devices go back to the ones the
- * stream is on, so that the node never claims devices PAL did not accept.
+ * Redirect the open PAL stream to the devices a route asked for; the stream type and
+ * attributes stay.  Called with stream_lock held on a started stream.  On failure the
+ * wanted devices go back to the ones the stream is on.
  */
 static int pw_pal_apply_devices_locked(struct pw_userdata *udata)
 {
@@ -1588,13 +1521,10 @@ static int pw_pal_apply_devices_locked(struct pw_userdata *udata)
 }
 
 /*
- * What a helper thread (the playback starter, the device switcher) was
- * launched for.  The thread runs detached and may only get to run after the
- * stream it was made for was closed, or closed and opened again (a format
- * renegotiation does exactly that).  It must neither touch a handle that is
- * gone nor the next stream's handle, so it keeps its own copy of the handle
- * and of the open generation and checks both, under stream_lock, before it
- * touches anything.
+ * What a helper thread (the playback starter, the device switcher) was launched for.
+ * It runs detached and may run after its stream was closed, or closed and opened
+ * again, so it keeps its own copy of the handle and of the open generation and
+ * checks both under stream_lock before it touches anything.
  */
 struct pw_pal_helper_arg {
     struct pw_userdata  *udata;
@@ -1611,12 +1541,11 @@ static bool pw_pal_helper_current(const struct pw_pal_helper_arg *a)
 }
 
 /*
- * Before pal_stream_start(): wait for the streams that are being stopped and closed on the devices of this one (see
- * pw_pal_closers).  A start that overlaps such a stop or close returns -ENODEV on the target, which is what a format change
- * does: the plugin closes the stream it had just started and opens another one on the same device.  The wait is bounded
- * (PW_PAL_START_GATE_MS); after it the start goes ahead as it would without the wait.  Called without stream_lock.
- * A helper thread (a != NULL) gets false when its stream was closed while it waited; the capture start (a == NULL) runs
- * on the main loop and waits there for the same short time the start itself takes.
+ * Before pal_stream_start(): wait, at most PW_PAL_START_GATE_MS, for the streams
+ * that are being stopped or closed on the devices of this one (pw_pal_closers); a
+ * start that overlaps one returns -ENODEV on the target.  Called without stream_lock.
+ * A helper thread (a != NULL) gets false when its stream was closed meanwhile; the
+ * capture start (a == NULL) runs on the main loop and waits there.
  */
 static bool pw_pal_wait_closers(struct pw_userdata *udata, const struct pw_pal_helper_arg *a)
 {
@@ -1654,20 +1583,16 @@ static bool pw_pal_wait_closers(struct pw_userdata *udata, const struct pw_pal_h
 }
 
 /*
- * Before pal_stream_open(): is a stream of the same PAL stream type and direction still being closed?  PAL gives every
- * stream the lowest free instance number of its type and direction when it is opened (ResourceManager::
- * getStreamInstanceID(), the graph key 0xAB000000) and takes it back when the stream is closed (~StreamPCM).  A format
- * change closes the stream the node had and opens another one at once: while the old one is still being stopped and closed
- * its instance 1 is taken, so the new stream is opened with instance 2, and the target has no graph for that (graph_open:
- * "failed to open plugin", pal_stream_start returns -19).  With the old stream gone the new one gets instance 1 again.
+ * Before pal_stream_open(): is a stream of the same PAL type and direction still
+ * being closed?  PAL gives a new stream the lowest free instance number and takes it
+ * back at close, so while the old stream is closing the new one gets instance 2, for
+ * which the target has no graph (pal_stream_start returns -19).
  *
- * True: the open is deferred, the caller returns without opening.  The node is put on pw_pal_start_waiters and the closer
- * thread that ends the last close of this type and direction signals start_event; pw_pal_start_event() then runs the start
- * on the main loop.  Nothing waits for a time and nothing blocks: the closer can take as long as PAL needs, and the main
- * loop (and the data thread, which starts a playback stream whose buffers arrive without one) keep running meanwhile.
- * False: no such close is under way (or the node has no event), the caller opens now.  Two streams that are really open at
- * the same time (two clients on nodes of the same PAL type) still get instances 1 and 2, as PAL intends.  Called without
- * stream_lock; a start that is already deferred stays so.
+ * True: the open is deferred.  The node goes on pw_pal_start_waiters, the closer that
+ * ends the last close of this type and direction signals start_event, and
+ * pw_pal_start_event() runs the start on the main loop; nothing waits for a time.
+ * False: open now (two streams really open at once still get instances 1 and 2).
+ * Called without stream_lock.
  */
 static bool pw_pal_start_deferred(struct pw_userdata *udata)
 {
@@ -1717,22 +1642,13 @@ static void pw_pal_start_event_destroy(struct pw_userdata *udata)
 }
 
 /*
- * Move the PAL stream to the devices the route asked for (pal_device_id) when
- * it runs on others (active_device_id).  Called by a helper thread with
- * stream_lock held, on a started stream; it returns with the lock held.
- *
- * pal_stream_set_device() takes PAL's stream mutex: it waits for the write or
- * read in flight, the switch itself is not quick, and the I/O thread waits for
- * it in turn.  stream_lock is therefore dropped around the call, so that the
- * main loop, which needs the lock for a volume or another route, does not wait
- * for it.  The route can change again meanwhile; the loop goes on until the
- * stream runs on what is wanted.
- *
- * *gone is set when the stream was closed, or closed and opened again,
- * meanwhile: nothing is left to do then.  Otherwise returns 0, or the PAL
- * error of the switch that failed, after the wanted devices were put back to
- * the ones the stream runs on, so that the node never claims devices PAL did
- * not accept.
+ * Move the stream to the devices the route asked for (pal_device_id) when it runs on
+ * others (active_device_id).  Called by a helper thread on a started stream with
+ * stream_lock held; returns with it held.  The lock is dropped around
+ * pal_stream_set_device(), which waits for the I/O in flight, and the loop goes on
+ * until the stream runs on what is wanted.  *gone is set when the stream was closed
+ * or reopened meanwhile.  Returns 0, or the PAL error after the wanted devices were
+ * put back to the active ones, so that the node never claims devices PAL refused.
  */
 static int pw_pal_switch_devices_locked(const struct pw_pal_helper_arg *a, bool *gone)
 {
@@ -1791,26 +1707,18 @@ static int pw_pal_switch_devices_locked(const struct pw_pal_helper_arg *a, bool 
 }
 
 /*
- * Pause, resume, flush and drain of the open PAL playback stream.
+ * Pause, resume, flush and drain of the open PAL playback stream.  They take the
+ * stream mutex like a write, so one control thread per open stream makes them; the
+ * main loop only records what is wanted (want_paused, flush_req, drain_req).
  *
- * PAL's pause, resume, flush and drain take the stream mutex like a write
- * does, so none of them runs on the main loop or in process().  They are made
- * by one control thread per open stream.  The main loop only records what is
- * wanted (want_paused when the node leaves or enters STREAMING, flush_req and
- * drain_req for the Flush and Drain commands) and starts the thread unless it
- * runs; the thread does one thing at a time until the PAL stream is as wanted.
+ * A write into a paused PCM stream blocks in the driver with PAL's mutex held, and
+ * the resume would wait behind it.  So the writer is asked to rest between two PAL
+ * writes (hold) before the pause and is let go after the resume; process() goes on
+ * queueing.  An offload node writes from process(): stream_ready is cleared and the
+ * pause waits for the process() calls already past that check (wr_users).
  *
- * A write into a paused PCM stream blocks in the driver with PAL's stream mutex
- * held, and the resume would wait behind it for ever.  So the sink's writer is
- * asked to come to rest between two PAL writes (hold) before the PAL stream is
- * paused, and is let go only after the resume.  process() goes on queueing
- * into the ring meanwhile.  A compressed offload node writes from process();
- * stream_ready is cleared for the same reason, and the pause waits for the
- * process() calls that were already past that check (wr_users).
- *
- * What fails here closes the stream and the node goes on as it did before
- * this existed: a cold start with the next buffer.  A pause or resume that
- * fails also turns the pause off for the node (no_pal_pause).
+ * What fails here closes the stream, as before; a failed pause or resume also turns
+ * the pause off for the node (no_pal_pause).
  */
 #define PW_PAL_PCTL_PARK_MS 1000
 
@@ -2006,12 +1914,10 @@ static int pw_pal_pctl_resume_locked(const struct pw_pal_helper_arg *a, bool *go
 }
 
 /*
- * A Flush command: what is queued is dropped, and where PAL supports it what
- * the DSP holds as well.  PAL flushes a paused stream only, so a stream that
- * runs is paused for it and left paused: the next step of the thread resumes
- * it, as it does for any paused stream whose node is streaming.  A paused
- * stream stays paused.  Where PAL does not flush (a low latency stream) the
- * queue is dropped and the stream goes on.
+ * A Flush command: what is queued is dropped, and where PAL supports it what the DSP
+ * holds.  PAL flushes a paused stream only, so a running stream is paused and left
+ * for the next step of the thread to resume.  Where PAL does not flush (low latency)
+ * the queue is dropped and the stream goes on.
  */
 static int pw_pal_pctl_flush_locked(const struct pw_pal_helper_arg *a, bool *gone)
 {
@@ -2090,11 +1996,9 @@ static int pw_pal_pctl_flush_locked(const struct pw_pal_helper_arg *a, bool *gon
 }
 
 /*
- * A Drain command: the audio that was handed over is played to its end.  A
- * PCM node's writer plays out its queue, also the rest that is shorter than a
- * PAL write (PAL's own drain does nothing for PCM).  A compressed offload
- * stream is drained by PAL, partially as the PulseAudio plugin does, which
- * keeps the DSP's decoder state for the next track.  A paused stream has
+ * A Drain command: the audio that was handed over is played to its end.  A PCM
+ * writer plays out its queue (PAL's drain does nothing for PCM); an offload stream
+ * is drained by PAL, partially, which keeps the decoder state.  A paused stream has
  * nothing to play out.
  */
 static int pw_pal_pctl_drain_locked(const struct pw_pal_helper_arg *a, bool *gone)
@@ -2155,15 +2059,10 @@ static void *pw_pal_pctl_thread(void *arg)
         if (!pw_pal_helper_current(a))
             break;
         /*
-         * A pause first, then a flush of the paused stream, then the resume,
-         * then a route change that was only recorded, then a drain of the
-         * running stream.  A route that changed while the stream was paused,
-         * or while a flush of an offload stream that PAL does not pause had
-         * stream_ready cleared, was recorded in switch_pending.  It is applied
-         * as soon as the stream runs again, and also when the node was
-         * corked and uncorked before this thread paused anything: then there
-         * is no pause or resume to follow.  A switcher thread that is running
-         * applies it itself.
+         * Order: pause, flush of the paused stream, resume, a route change that was only
+         * recorded in switch_pending (while paused, while an offload flush had stream_ready
+         * cleared, or after a cork and uncork that paused nothing), then a drain.  A switcher
+         * thread that is running applies the route itself.
          */
         if (udata->want_paused && !udata->pal_paused)
             act = PW_PAL_PCTL_PAUSE;
@@ -2383,12 +2282,9 @@ static void *pw_pal_starter_thread(void *arg)
     }
 
     /*
-     * A route may have changed while pal_stream_start() was running.  Apply
-     * it before the stream is declared ready.  stream_ready is set under the
-     * lock, in the same locked section that finds nothing left to switch, so
-     * a switch is either seen here or applied by the device switcher
-     * afterwards.  If the stream was closed meanwhile there is nothing left to
-     * configure.
+     * A route may have changed while pal_stream_start() ran: apply it before the stream
+     * is declared ready.  stream_ready is set in the same locked section that finds
+     * nothing left to switch, so a switch is either seen here or applied by the switcher.
      */
     if (!current) {
         pthread_mutex_unlock(&udata->stream_lock);
@@ -2437,12 +2333,10 @@ out:
 }
 
 /*
- * The device switcher: applies a route change to a started stream.  The main
- * loop only records the wanted devices and starts this thread (one at a time);
- * the PAL call, which can take long and which waits for the I/O thread's call
- * and holds it up in turn, never runs on the main loop.  A switch that fails
- * is reported to the card the way the starter reports one, with the devices
- * the stream stays on.
+ * The device switcher applies a route change to a started stream.  The main loop only
+ * records the wanted devices and starts this thread, one at a time.  A switch that
+ * fails is reported to the card like the starter's, with the devices the stream
+ * stays on.
  */
 static void *pw_pal_switcher_thread(void *arg)
 {
@@ -2534,12 +2428,9 @@ static int32_t pa_pal_out_cb(pal_stream_handle_t *stream_handle,
     return 0;
 }
 /*
- * The gain PAL applies to the stream: 0.0 is silence and 1.0 is no
- * attenuation.  It is sent the way the PulseAudio plugin sends it: one value
- * for all channels, the loudest of the channel volumes (PAL averages the
- * first two values of a stereo stream anyway).  The values of Props are
- * linear amplitudes, which is what PipeWire's own software volume would have
- * applied.  PAL cannot amplify, so anything above 1.0 is limited.
+ * The gain PAL applies: 0.0 is silence, 1.0 no attenuation.  Sent as the PulseAudio
+ * plugin does: one value, the loudest of the channel volumes.  Props are linear
+ * amplitudes.  PAL cannot amplify, so anything above 1.0 is limited.
  */
 static float pw_pal_node_gain(const struct pw_userdata *udata)
 {
@@ -2557,19 +2448,11 @@ static float pw_pal_node_gain(const struct pw_userdata *udata)
 }
 
 /*
- * Send the volume of the node to the PAL stream.  The caller holds
- * stream_lock and the stream has been started: either this is the starter
- * thread of a sink or the start of a source, which has just returned from
- * pal_stream_start() (at_start), or stream_ready is set (a volume that was
- * set while the stream runs).
- *
- * Does nothing when no volume has been set, so PAL keeps the volume it has.
- * A new PAL stream already runs at full volume, so at_start also does nothing
- * when the saved gain is 1.0 and the node is not muted: the plugin never sends
- * a volume of its own after pal_stream_start().  Only a volume that differs
- * from that, saved while the node was idle, is sent at the start of the stream.
- * A volume that is set while the stream runs is always sent, also 1.0, because
- * the stream may be at a lower volume.
+ * Send the volume of the node to the started PAL stream.  The caller holds
+ * stream_lock.  at_start: the starter or the start of a source has just returned
+ * from pal_stream_start(); otherwise stream_ready is set.  Nothing is sent when no
+ * volume was set.  A new stream is at full volume, so at_start also sends nothing for
+ * gain 1.0 and not muted; a volume set while the stream runs is always sent, also 1.0.
  */
 static int pw_pal_apply_volume_locked(struct pw_userdata *udata, bool at_start)
 {
@@ -2621,9 +2504,8 @@ static int pw_pal_apply_volume_locked(struct pw_userdata *udata, bool at_start)
 }
 
 /*
- * Take volume, mute and channelVolumes out of a Props object and keep them.
- * Whatever the object does not mention stays as it was.  The caller holds
- * stream_lock.  Returns true when something was set.
+ * Take volume, mute and channelVolumes out of a Props object and keep them; what it
+ * does not mention stays.  Caller holds stream_lock.  True when something was set.
  */
 static bool pw_pal_volume_store_locked(struct pw_userdata *udata, const struct spa_pod *props)
 {
@@ -2657,28 +2539,16 @@ static bool pw_pal_volume_store_locked(struct pw_userdata *udata, const struct s
 }
 
 /*
- * Publish the volume of a sink or source node as the Props of its pw_stream, so that
- * the graph can read it back.  A node that is not told about a volume has
- * nothing to read: WirePlumber's node.features.audio.no-dsp = true leaves no
- * audioconvert in front of the node, whose Props would otherwise hold the
- * volume, and then wpctl reads 0.00 and wpctl set-volume writes nothing.  With
- * these Props the node answers like any other volume node: wpctl, pactl and
- * pw-cli read what was set, and what they write comes back to
- * pw_pal_volume_set() through the param_changed event of the stream.
+ * Publish the volume of a sink or source node as the Props of its pw_stream so that
+ * the graph can read it back: with node.features.audio.no-dsp there is no audioconvert
+ * in front of the node to hold it, and wpctl reads 0.00 and set-volume writes
+ * nothing.  What is written comes back through param_changed to pw_pal_volume_set().
+ * Main loop only (pw_stream_update_params()), without stream_lock.
  *
- * Whatever is saved in the vol_* fields is published, and a node that has no
- * volume yet publishes full volume, not muted, with one value per channel
- * (the channels of the negotiated format, else the default of the node).  Must
- * be called on the main loop, as pw_stream_update_params() requires, and not
- * with stream_lock held.
- *
- * It is not called from the param_changed event that delivers a Props write:
- * the adapter in front of the node is still handing that write on to its
- * audioconvert, and publishing from inside it was seen to leave the convert
- * node at its old volume for the first write while a stream runs (wpctl then
- * read the old volume until the next write).  pw_pal_volume_props_request()
- * leaves the publishing to the next turn of the main loop instead, which also
- * makes a burst of writes publish once.
+ * Not called from the param_changed that delivers a Props write: the adapter is still
+ * handing that write on to its audioconvert, and publishing from inside it left the
+ * convert node at its old volume for the first write.  pw_pal_volume_props_request()
+ * defers it to the next turn of the main loop, which also folds a burst into one.
  */
 static void pw_pal_volume_props_publish(struct pw_userdata *udata)
 {
@@ -3589,13 +3459,9 @@ static int pw_pal_close_stream_locked(struct pw_userdata *udata)
             pw_log_info("playback: stop requested while starter thread running");
         }
         /*
-         * No PAL write or read may be in flight when the PAL stream is stopped
-         * and closed, and none of it may hold the main loop: the I/O thread
-         * plays out what is queued, a PAL write or read can take a while to
-         * return, a PAL start or device switch of a helper thread holds the
-         * stream's mutex, and pal_stream_stop() and pal_stream_close() take
-         * time of their own.  The thread is asked to stop here; a closer
-         * thread waits for it, stops and closes the stream.
+         * No PAL write or read may be in flight when the stream is stopped and closed, and
+         * none may hold the main loop: ask the I/O thread to stop here and let a closer
+         * thread wait for it, then stop and close.
          */
         if (udata->io) {
             w = udata->io;
@@ -3661,17 +3527,11 @@ static int close_pal_stream(struct pw_userdata *udata)
     return rc;
 }
 /*
- * PCM format of the client, as PAL wants it.
- *
- * The sink and source nodes offer these formats (rate, channels and sample
- * format are the client's choice within what is listed) so that the client's
- * own adapter has nothing to convert, and the PAL stream is opened with
- * exactly the negotiated values.  Rate conversion and channel mixing then
- * happen in the DSP graph that PAL builds, not in PipeWire.
- *
- * PAL has no float format, so float clients still get their samples
- * converted to one of these integer formats by the client's adapter.  That
- * conversion does not touch rate or channels.
+ * PCM format of the client, as PAL wants it.  The nodes offer these formats so that
+ * the client's adapter has nothing to convert and the PAL stream is opened with the
+ * negotiated values; rate conversion and channel mixing happen in the DSP graph.
+ * PAL has no float format, so a float client's adapter converts to an integer one,
+ * leaving rate and channels alone.
  */
 #define PW_PAL_MAX_PCM_CHANNELS 8
 
@@ -3756,9 +3616,8 @@ static uint8_t pw_pal_channel_to_pal(uint32_t spa_channel)
 }
 
 /*
- * Channel map for the negotiated format.  The client's positions are used
- * when they are all ones PAL knows; otherwise the usual layout for that
- * channel count.
+ * Channel map for the negotiated format: the client's positions when PAL knows all of
+ * them, otherwise the usual layout for that channel count.
  */
 static void pw_pal_fill_channel_map(const struct spa_audio_info_raw *raw,
         struct pal_channel_info *ci)
@@ -3780,28 +3639,16 @@ static void pw_pal_fill_channel_map(const struct spa_audio_info_raw *raw,
 }
 
 /*
- * What the node offers to its peer.  Every field the configuration did not
- * pin is a choice, so the peer's format is accepted as it is.  The first
- * value of a choice is the preferred one, used when the peer has no opinion.
+ * What the node offers its peer.  Every field the configuration did not pin is a
+ * choice; the first value is the preferred one.  A sink is the input port and the
+ * client's adapter offers its format first, so plain choices match it.
  *
- * Where this node is the input port (a sink), the client's own adapter
- * is the output port and offers the client's format first, so plain choices
- * are enough: the client's rate, channels and format are matched first and,
- * when this node can take them, they are the ones that are used.
- *
- * Where this node is the output port (a source), PipeWire takes the
- * output's offer, replaces every choice in it by its first value and tries
- * that against the client.  Those first values would win over the client's,
- * and the client's adapter would convert to them.  The choices of a source
- * are therefore marked SPA_POD_PROP_FLAG_DONT_FIXATE, which keeps them
- * choices so that the client's values are matched.
- *
- * Such an offer has nothing fixed in it, and WirePlumber, which fixates the
- * node's formats to configure it, would put an empty Format (no channels) on
- * the idle node and the first client's adapter would refuse it.  A source
- * therefore offers a second format, the fixed default (see
- * pw_pal_build_pcm_default_format), which WirePlumber takes.  It is last, so
- * PipeWire only falls back to it when the client matches nothing else.
+ * A source is the output port: PipeWire fixates its offer to the first value of every
+ * choice and tries that against the client, whose adapter would then convert.  The
+ * choices of a source are therefore marked SPA_POD_PROP_FLAG_DONT_FIXATE.  Such an
+ * offer has nothing fixed, and WirePlumber would put an empty Format on the idle node,
+ * which the first client refuses; a fixed default (pw_pal_build_pcm_default_format) is
+ * offered last and PipeWire falls back to it only when the client matches nothing else.
  */
 static const struct spa_pod *pw_pal_build_pcm_enum_format(struct spa_pod_builder *b,
         uint32_t id, const struct pw_userdata *udata)
@@ -3878,10 +3725,9 @@ static const struct spa_pod *pw_pal_build_pcm_default_format(struct spa_pod_buil
 }
 
 /*
- * Fill the PAL media config from the format that was negotiated, and size
- * the buffers for it.  The caller holds stream_lock and calls this right
- * before pal_stream_open(), so the stream is always opened with the format
- * that is current at that moment, whichever thread opens it.
+ * Fill the PAL media config from the negotiated format and size the buffers for it.
+ * Caller holds stream_lock and calls this right before pal_stream_open(), so the
+ * stream is opened with the format that is current, whichever thread opens it.
  */
 static int pw_pal_apply_negotiated_format(struct pw_userdata *udata)
 {
@@ -4455,23 +4301,15 @@ static void pw_pal_change_stream_param(void *data, uint32_t id, const struct spa
  * A capture node must not start a link with a buffer id left in its IO area.
  *
  * A pw_stream that produces data gets a buffer back when the consumer sets
- * io->buffer_id with status NEED_DATA, and the stream's process step then puts
- * that buffer in the queue process() dequeues from.  When a link goes away the
- * stream forgets its buffers, but it clears the id only if the area still says
- * HAVE_DATA.  A consumer that has just returned its last buffer leaves NEED_DATA
- * and that id behind.  The next link gives the stream its buffers again, all of
- * them free, and the first cycle then returns the stale id as well: one buffer is
- * in the queue twice and the queue has one entry more than there are buffers.
- * process() is then handed the same buffer twice in a row, and it writes the
- * next block into the buffer the consumer is still reading.  A recording shows
- * it as every (buffers + 1)th block being a copy of the block before it, the
- * real one lost.
- *
- * The buffers have just been set up and nothing has been returned yet, so an id
- * that is not data on its way to the consumer is stale: the area is cleared of
- * it when it is handed over and again when the buffers arrive, whichever comes
- * last.  The area is only written here, in the main loop, while the node is not
- * running; the stream itself clears it in the same place when it drops its buffers.
+ * io->buffer_id with NEED_DATA.  When a link goes away the stream clears the id only
+ * if the area still says HAVE_DATA, so a consumer that has just returned its last
+ * buffer leaves NEED_DATA and the id behind.  The next link returns that stale id
+ * too: one buffer is queued twice, process() gets it twice in a row and overwrites
+ * the block the consumer is still reading (every (buffers + 1)th block of a recording
+ * is a copy of the one before).  Nothing has been returned when the buffers are set
+ * up, so an id that is not data on its way is stale: it is cleared when the area is
+ * handed over and again when the buffers arrive.  Written only here, in the main
+ * loop, while the node is not running.
  */
 static void pw_pal_capture_reset_io(struct pw_userdata *udata)
 {
@@ -4774,12 +4612,8 @@ static void pw_pal_userdata_destroy(struct pw_userdata *udata)
     pw_properties_free(udata->props);
     pthread_mutex_destroy(&udata->stream_lock);
     /*
-     * Give the pal_init() reference back, now that this node has no PAL stream
-     * left.  The last reference makes PAL stop and join its own threads
-     * (ResourceManager::deinit).  Without it those threads are still running
-     * when the process exits, and the destructor of a static condition
-     * variable of PAL waits for them for ever: PipeWire then never finishes
-     * stopping and systemd has to kill it.
+     * Give the pal_init() reference back now that this node has no PAL stream left.  The
+     * last reference makes PAL stop and join its own threads (ResourceManager::deinit).
      */
     if (udata->pal_inited) {
         pw_pal_wait_for_closers();
@@ -4921,11 +4755,9 @@ static size_t pw_stream_get_buffer_size(struct pw_userdata *udata, struct pal_me
         return (length/udata->frame_size) * udata->frame_size;
 }
 /*
- * The PulseAudio plugin gives a sink a fixed latency of one buffer of its
- * type (pa_sink_set_fixed_latency()): 5 ms for low latency, 20 ms for deep
- * buffer.  What PipeWire has for it is node.latency, which the graph follows:
- * it cycles at the smallest latency of its active nodes.  A node.latency that
- * is configured stays as it is.
+ * The PulseAudio plugin gives a sink a fixed latency of one buffer of its type: 5 ms
+ * for low latency, 20 ms for deep buffer.  PipeWire's equivalent is node.latency,
+ * which the graph follows; a configured node.latency stays as it is.
  */
 static void pw_pal_set_default_latency(struct pw_userdata *udata)
 {
@@ -5484,13 +5316,10 @@ out:
 }
 
 /*
- * pipewire-pulse sends volume and mute of a device that belongs to a card
- * through the Route param instead of the node.  They are treated like a
- * write on the node: a playback node keeps them and sets them on its PAL
- * stream, and the node's own Props follow, so that the node keeps reporting
- * the value that was set (PipeWire's software volume does not apply it, see
- * the node properties set in pipewire__module_init).  A capture node leaves the
- * volume to PipeWire.
+ * pipewire-pulse sends volume and mute of a device that belongs to a card through
+ * the Route param instead of the node.  They are treated like a write on the node: a
+ * playback node keeps them, sets them on its PAL stream, and its own Props follow.
+ * A capture node leaves the volume to PipeWire.
  */
 static int pw_pal_card_set_props(void *data, const struct spa_pod *props)
 {
@@ -5748,17 +5577,12 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 
     if (udata->isplayback && !udata->is_sva) {
         /*
-         * The volume of a playback node is applied by PAL.  The adapter of the
-         * stream would apply it a second time as software volume, so a node
-         * at 50 % would play at 25 %.  Clamping what it applies to unity keeps
-         * it out of the way and lets it go on storing and reporting the
-         * volume that was set, which is what clients read back.  Mute is
-         * left to it, as muting twice does no harm.
-         *
-         * Capture nodes are not clamped.  PAL's volume is a calibration level
-         * picked for playback graphs, and a capture graph may have nothing
-         * for it, so the software volume of the adapter (default mode) stays
-         * as the fallback and is applied in addition when PAL does apply it.
+         * PAL applies the volume of a playback node, and the stream's adapter would apply it
+         * again as software volume (50 % would play at 25 %).  Clamping what the adapter
+         * applies to unity keeps it out of the way while it goes on storing and reporting the
+         * volume that was set; mute is left to it.  Capture nodes are not clamped: PAL's
+         * volume is a calibration level for playback graphs, so the software volume of the
+         * adapter stays as the fallback.
          */
         if (pw_properties_get(udata->stream_props, "channelmix.min-volume") == NULL)
             pw_properties_set(udata->stream_props, "channelmix.min-volume", "1.0");

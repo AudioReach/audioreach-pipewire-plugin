@@ -13,14 +13,11 @@
 #include <PalDefs.h>
 
 /*
- * A PAL "card" is an in-process SPA device that exposes the PAL endpoints as
- * standard PipeWire Profile / Route parameters.  The PAL nodes created by the
- * module (one per PAL stream type) bind to it through card.profile.device.
- *
- * Detection (evdev jacks) only changes the availability of a route.  Which
- * route is active is decided by WirePlumber (or by a client calling
- * set_param(Route)); the card only intervenes to leave a route that has
- * become unavailable.
+ * A PAL "card" is an in-process SPA device that exposes the PAL endpoints as standard
+ * PipeWire Profile / Route parameters.  The PAL nodes created by the module bind to
+ * it through card.profile.device.  Detection (evdev jacks) only changes the
+ * availability of a route; WirePlumber or a client chooses it, and the card only
+ * leaves a route that has become unavailable.
  */
 
 /* Upper bound on PAL devices in one route (matches MAX_DEVICES in the plugin) */
@@ -41,13 +38,10 @@ struct pw_pal_card_node_ops {
 };
 
 /*
- * Create the card described by the module arguments (card.name, card.routes)
- * and register it with the context.  The card is destroyed together with
- * the module.
- *
- * The caller has called pal_init().  When this returns 0 the card owns that
- * reference and gives it back with pal_deinit() when it is destroyed; when it
- * returns an error the reference is still the caller's.
+ * Create the card described by the module arguments (card.name, card.routes) and
+ * register it with the context; it is destroyed with the module.  The caller has
+ * called pal_init(): when this returns 0 the card owns that reference and gives it
+ * back with pal_deinit() on destroy, on an error it is still the caller's.
  */
 int pw_pal_card_module_init(struct pw_impl_module *module,
 			    const struct pw_properties *props);
