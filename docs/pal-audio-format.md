@@ -5,9 +5,10 @@ sample rate, channel count and sample format, `pal_stream_open()` is called with
 exactly those values, and PipeWire does not resample or convert in between.
 This applies to every PCM node of the plugin, with or without the PAL card.
 
-It needs two small opt-in configuration files (see "Enabling it"). Without
-them the plugin still follows what PipeWire gives it, and PipeWire's default
-is to convert everything to 32-bit float at one graph rate.
+It needs two small configuration files (see "Enabling it"), which `make
+install` puts in place. Without them the plugin still follows what PipeWire
+gives it, and PipeWire's default is to convert everything to 32-bit float at
+one graph rate.
 
 ## Why PipeWire converts by default
 
@@ -33,14 +34,16 @@ its own adapter.
 
 ## Enabling it
 
-1. `configs/pw-pal-rates.conf` in `/etc/pipewire/pipewire.conf.d/`: lets the
-   graph run at the client's rate (the rates the PAL nodes offer).
-2. `configs/wireplumber/51-pal-no-dsp.conf` in
-   `/etc/wireplumber/wireplumber.conf.d/`: runs devices in passthrough mode and
-   streams in convert mode, so channels and sample format follow too.
+1. `configs/pw-pal-rates.conf`, installed in
+   `/usr/share/pipewire/pipewire.conf.d/`: lets the graph run at the client's
+   rate (the rates the PAL nodes offer).
+2. `configs/wireplumber/51-pal-no-dsp.conf`, installed in
+   `/usr/share/wireplumber/wireplumber.conf.d/`: runs devices in passthrough
+   mode and streams in convert mode, so channels and sample format follow too.
 
-Use 1 alone to follow the rate only. Both together follow rate, channels and
-bit width. Neither is installed by `make install`.
+Both are installed by `make install`. With 1 alone (delete 2) only the rate
+follows. Both together follow rate, channels and bit width. Delete both to get
+the PipeWire defaults.
 
 Nodes that do not follow the client: the compressed offload sink and the Voice
 UI source (they have their own fixed formats), and any node that fixes all of
@@ -112,7 +115,7 @@ lines appear with `PIPEWIRE_DEBUG='3,*pal*:4'`.
 
 ## Test cases
 
-Tests 1 to 6 need `pw-pal-rates.conf` and `51-pal-no-dsp.conf` installed.
+Tests 1 to 6 need `pw-pal-rates.conf` and `51-pal-no-dsp.conf` in place, as `make install` leaves them.
 
 | # | Case | Commands | Expected |
 |---|---|---|---|

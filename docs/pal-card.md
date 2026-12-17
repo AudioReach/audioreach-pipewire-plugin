@@ -1,10 +1,11 @@
 # PAL card: logical sinks and sources with selectable ports
 
-The PAL card is an opt-in way to expose the PAL audio endpoints. It replaces
-one node per endpoint (`pal_sink_headset_ll`, `pal_sink_speaker_ll`, ...) with
-logical nodes that have ports, the model PulseAudio's `module-pal-card`
-presents. The per-node configuration in `configs/pw-pal-plugin.conf` still
-works unchanged.
+The PAL card exposes the PAL audio endpoints as logical nodes that have
+ports, the model PulseAudio's `module-pal-card` presents. It replaces the
+earlier configuration with one node per endpoint (`pal_sink_headset_ll`,
+`pal_sink_speaker_ll`, ...), whose file `pw-pal-plugin.conf` is no longer
+shipped. The plugin itself still takes the per-node arguments, so a
+configuration of your own that creates such nodes works as before.
 
 ## Model
 
@@ -45,9 +46,9 @@ client code.
 
 ## Enabling it
 
-1. Use `configs/pw-pal-card.conf` instead of the endpoint nodes in
-   `pw-pal-plugin.conf`. Do not install both. Both would create PAL nodes for
-   the same endpoints.
+1. `make install` puts the files below in place. `pw-pal-card.conf` creates the
+   card and its nodes. Do not add a second configuration that creates PAL nodes
+   for the same endpoints.
 2. The card module is first in the file. The nodes find the card by
    `card.name` when they load, so keep that order.
    A file of the same name in `~/.config/pipewire/pipewire.conf.d/` does not
@@ -57,10 +58,23 @@ client code.
    (`card 'pal_card' exists already`). To use a changed copy, point
    `PIPEWIRE_CONFIG_DIR` at a directory that holds all the files, or edit the
    installed one.
-3. Optional but recommended: the WirePlumber hook in `configs/wireplumber/`
-   (see "Policy" below).
-4. Optional: `configs/pw-pal-targets.conf`, to publish only the routes the
-   target supports (see "Supported devices per target" below).
+3. The WirePlumber hook in `configs/wireplumber/` keeps a chosen route (see
+   "Policy" below).
+4. `configs/pw-pal-targets.conf` publishes only the routes the target supports
+   (see "Supported devices per target" below).
+
+Files installed by `make install`:
+
+| File in the repository | Installed in |
+|---|---|
+| `configs/pw-pal-card.conf`, `configs/pw-pal-targets.conf`, `configs/pw-pal-rates.conf` | `/usr/share/pipewire/pipewire.conf.d/` |
+| `configs/pal-compress-offload-sink.conf` | `/usr/share/pipewire/pipewire-pulse.conf.d/` |
+| `configs/60-disable-alsa.conf`, `configs/wireplumber/50-pal-keep-route.conf`, `configs/wireplumber/51-pal-no-dsp.conf` | `/usr/share/wireplumber/wireplumber.conf.d/` |
+| `configs/wireplumber/pal-keep-route.lua` | `/usr/share/wireplumber/scripts/device/` |
+
+`pw-pal-rates.conf` and `51-pal-no-dsp.conf` change how formats are negotiated
+for the whole system, see [pal-audio-format.md](pal-audio-format.md); delete
+them from the installed directories to go back to the PipeWire defaults.
 
 ## Who does what
 
@@ -125,9 +139,9 @@ device changed availability. Newly plugged outputs are still selected, and a
 device whose route went away still gets the best remaining one. The hook only
 touches cards with `device.api = pal`.
 
-Install the script as `scripts/device/pal-keep-route.lua` in the WirePlumber
-data directory and `50-pal-keep-route.conf` in
-`/etc/wireplumber/wireplumber.conf.d/`. The hook was run on WirePlumber 0.5.21.
+The script is installed as `scripts/device/pal-keep-route.lua` in the
+WirePlumber data directory and `50-pal-keep-route.conf` in its
+`wireplumber.conf.d/`. The hook was run on WirePlumber 0.5.21.
 The scripts it hooks into (`select-routes.lua`, `find-best-routes.lua`,
 `apply-routes.lua`) were compared with 0.5.8 and 0.5.14 and have the same hook
 names and data. It was not run on those two versions.
@@ -298,7 +312,7 @@ What PAL gets, and what stays with PipeWire:
 ## Audio format
 
 The sample rate, channel count and bit width PAL is opened with follow the
-client when the opt-in configuration for that is installed. This is separate
+client when the configuration for that is installed. This is separate
 from routing and works with or without the card. See `pal-audio-format.md`.
 
 ## Supported devices per target
@@ -306,7 +320,7 @@ from routing and works with or without the card. See `pal-audio-format.md`.
 `pw-pal-card.conf` lists every route a board might have, and a given target has
 only some of the PAL devices. `configs/pw-pal-targets.conf` says which, per
 target, so the card publishes only the routes the target supports. It is
-a PipeWire configuration fragment (install it next to `pw-pal-card.conf`):
+a PipeWire configuration fragment (installed next to `pw-pal-card.conf`):
 
 ```
 pal.targets = [
@@ -372,8 +386,6 @@ key has not been checked on hardware.
   `pal_init`), so the file exists on a real board.
 * A `pal.targets` file is read when PipeWire starts. Changing it needs a
   restart of PipeWire.
-* `configs/90-device-detection.lua` expects a `jack.connected` property that
-  nothing in this repository publishes. It is not used by the card.
 
 ## Validation
 
@@ -437,7 +449,7 @@ PAL device ids: 3 speaker, 4 wired headset, 9 aux digital (DP), 10 HDMI.
 | 16 | Switch during start | switch while a stream is still opening (slow start) | `set_device` is logged only after `pal_stream_start` has returned |
 | 17 | Compressed offload (regression) | play MP3 or AAC to `pal_sink_speaker_compress` as before | log shows `stream type 3`; no PAL stream is opened while the node is idle; route switches use `set_device` |
 | 18 | Voice UI (regression) | use `pw-voiceui` as before | `pal_source_voice_ui` has no `device.id`; it never appears in a route change |
-| 19 | Existing config | use `configs/pw-pal-plugin.conf` without the card | per-node behaviour and PAL call sequence unchanged, except that the volume 1.0 the plugin used to send after every start is gone (tests 41 and 49) |
+| 19 | Nodes without the card | a configuration of your own that loads the module with per-node arguments and no `card.name` (the former `pw-pal-plugin.conf`, which is no longer shipped) | per-node behaviour and PAL call sequence unchanged, except that the volume 1.0 the plugin used to send after every start is gone (tests 41 and 49) |
 | 20 | PAL routing check | during 4 to 14 run `PIPEWIRE_DEBUG=3 pipewire` and filter for `pal_stream_open` and `pal_stream_set_device` | the stream type at open never changes; only the device id changes |
 | 21 | No targets file | start with `pw-pal-card.conf` only | all 8 routes published; info line `no pal.targets configured` |
 | 22 | Target entry | add `pw-pal-targets.conf`; `cat /proc/asound/cards`, or put `card.sound-card = "qcs9100-ridesx-snd-card"` in the card module args; `PIPEWIRE_DEBUG=3 pipewire 2>&1 \| grep -E 'pw-pal-target\|skipped\|not created'` | `using the pal.targets entry 'qcs9100_ridesx'`; routes `speaker`, `dp` and `builtin-mic` only, the other five logged as skipped; all five nodes created |
