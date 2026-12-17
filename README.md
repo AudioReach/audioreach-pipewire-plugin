@@ -8,7 +8,11 @@ pipewire-plugin: This module integrates with the Pipewire core to load the PAL c
 
 ## Documentation:
 
-To be available soon.
+[PAL card: logical sinks and sources with selectable ports](docs/pal-card.md) describes the opt-in card configuration, manual and automatic port switching, and how to validate it.
+
+[PAL stream format](docs/pal-audio-format.md) describes how `pal_stream_open` follows the client's sample rate, channel count and bit width, the two opt-in configuration files that enable it, and its limits.
+
+[Supported devices per target](docs/pal-card.md#supported-devices-per-target) describes `configs/pw-pal-targets.conf`: which PAL devices a target has, chosen by the ALSA sound card name the way PAL chooses its own files, so the card publishes only the routes the target supports.
 
 ## License:
 

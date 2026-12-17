@@ -40,6 +40,7 @@
 #include <agm/agm_api.h>
 #include <pthread.h>
 #include "SoundTriggerUtils.h"
+#include "pw-pal-card.h"
 
 
 #define LOG_TAG "pw-pal-plugin"
@@ -62,9 +63,7 @@ PW_LOG_TOPIC_STATIC(log_topic, "log:" LOG_TAG);
 #define PW_LOW_LATENCY_BUFFER_DURATION_MS 5
 #define PW_DEEP_BUFFER_BUFFER_DURATION_MS 20
 #define MAX_NAME_LENGTH 20
-#define DEV_INPUT_DIR "/dev/input"
-#define FILE_PREFIX "event"
-#define MAX_DEVICES 4
+#define MAX_DEVICES PW_PAL_CARD_MAX_PAL_DEVICES
 #define PW_DEFAULT_CAPTURE_QUANTUM_FRAMES 1024
 #define SVA_DEBUG_DUMP_LOCATION "/tmp"
 #define SVA_SOURCE_BUF_SIZE 512
@@ -134,6 +133,18 @@ struct pw_userdata {
     uint32_t frame_size;
     struct spa_audio_info format;
 
+    /*
+     * A PCM node opens its PAL stream with the format the client
+     * negotiated (rate, channels, sample format), so that PipeWire's
+     * adapter has nothing to convert.  `info` is then only the preferred
+     * format.  A property in the node's configuration (audio.rate,
+     * audio.channels, audio.format) pins that field to the configured
+     * value, which is the behaviour before this existed.  Not used for
+     * Voice UI and compressed offload nodes.
+     */
+    bool follow_format;
+    bool pin_rate, pin_channels, pin_format;
+
     unsigned int do_disconnect:1;
 
     pal_stream_handle_t *stream_handle;
@@ -144,6 +155,41 @@ struct pw_userdata {
     pal_device_id_t pal_device_id[MAX_DEVICES];
     uint32_t no_of_devices;
     bool is_offload;
+
+    /*
+     * Card routing.  The PAL stream type (stream_attributes) is fixed when
+     * the stream is opened; a route only ever changes the PAL devices.
+     *
+     * stream_lock serialises the PAL device switch against opening/closing
+     * the stream and against the starter thread.  It is never held across
+     * pal_stream_start().  Lock order: stream_lock, then nothing else.
+     *   pal_device_id/no_of_devices/pal_device  devices wanted by the route
+     *   active_device_id/active_no_of_devices   devices the PAL stream runs on
+     *   switch_pending  a switch that arrived while the playback starter
+     *                   thread was inside pal_stream_start(); it applies it
+     */
+    struct pw_pal_card_binding *card_binding;
+    pthread_mutex_t stream_lock;
+    bool switch_pending;
+    pal_device_id_t active_device_id[MAX_DEVICES];
+    uint32_t active_no_of_devices;
+
+    /*
+     * Volume of a playback node.  Whatever sets it (a Props write on the node,
+     * or the volume of a Route of the card) is kept here, under stream_lock,
+     * for as long as the node lives.  It is sent to PAL when the stream
+     * has started and again whenever it changes while the stream runs.  Until
+     * something sets a volume nothing is sent and PAL keeps its own default.
+     *   vol_set     a volume or mute has been received
+     *   vol_master  Props 'volume'
+     *   vol_ch      Props 'channelVolumes', vol_n_ch values (0: none)
+     *   vol_mute    Props 'mute'
+     */
+    bool            vol_set;
+    bool            vol_mute;
+    float           vol_master;
+    uint32_t        vol_n_ch;
+    float           vol_ch[SPA_AUDIO_MAX_CHANNELS];
 
     pal_audio_fmt_t  codec_aud_fmt_id;
     uint32_t         codec_spa_subtype;
@@ -167,6 +213,10 @@ struct pw_userdata {
     pthread_t       starter_thread;
     volatile bool   stream_ready;     /* set true once pal_stream_start returns */
     volatile bool   stop_requested;   /* set true when stream must stop */
+    uint32_t        open_gen;         /* bumped on every pal_stream_open, under stream_lock */
+
+    /* this node holds one reference taken by pal_init(), to be given back with pal_deinit() */
+    bool            pal_inited;
 
     /* capture reader thread */
     pthread_t       reader_thread;
@@ -346,7 +396,7 @@ static int pw_pal_set_aac_decoder_config(struct pw_userdata *udata)
 
 static void sva_set_state(struct pw_userdata *udata, enum sva_state next_state);
 static void sva_emit_props_changed(struct pw_userdata *udata);
-static void pw_pal_set_volume(struct pw_userdata *udata, float gain);
+static int pw_pal_apply_volume_locked(struct pw_userdata *udata);
 static void *pw_pal_reader_thread(void *arg)
 {
     struct pw_userdata *udata = arg;
@@ -409,30 +459,136 @@ static void *pw_pal_reader_thread(void *arg)
 
 
 static int close_pal_stream(struct pw_userdata *udata);
+static void pw_pal_fill_device(struct pw_userdata *udata, uint32_t i, pal_device_id_t id);
+
+static bool pw_pal_devices_equal(const pal_device_id_t *a, uint32_t na,
+        const pal_device_id_t *b, uint32_t nb)
+{
+    return na == nb && memcmp(a, b, na * sizeof(a[0])) == 0;
+}
+
+/*
+ * Redirect the open PAL stream to the devices a route asked for.
+ * Only the devices change: the stream type and attributes stay as they were
+ * when the stream was opened.  Called with stream_lock held, on a stream that
+ * has been started.  On failure the wanted devices go back to the ones the
+ * stream is on, so that the node never claims devices PAL did not accept.
+ */
+static int pw_pal_apply_devices_locked(struct pw_userdata *udata)
+{
+    uint32_t i;
+    int rc;
+
+    if (pw_pal_devices_equal(udata->pal_device_id, udata->no_of_devices,
+                udata->active_device_id, udata->active_no_of_devices))
+        return 0;
+
+    pw_log_info("%s: pal_stream_set_device: %u device(s), first id %u -> %u",
+            udata->stream_props ? pw_properties_get(udata->stream_props, PW_KEY_NODE_NAME) : "",
+            udata->no_of_devices, udata->active_device_id[0], udata->pal_device_id[0]);
+
+    rc = pal_stream_set_device(udata->stream_handle, udata->no_of_devices,
+            udata->pal_device);
+    if (rc) {
+        pw_log_error("pal_stream_set_device failed: %d, staying on device %u",
+                rc, udata->active_device_id[0]);
+        udata->no_of_devices = udata->active_no_of_devices;
+        for (i = 0; i < udata->no_of_devices; i++) {
+            udata->pal_device_id[i] = udata->active_device_id[i];
+            pw_pal_fill_device(udata, i, udata->pal_device_id[i]);
+        }
+        return rc;
+    }
+    udata->active_no_of_devices = udata->no_of_devices;
+    memcpy(udata->active_device_id, udata->pal_device_id, sizeof(udata->active_device_id));
+    return 0;
+}
+
+/*
+ * What a starter thread was launched for.  The thread runs detached and may
+ * only get to run after the stream it was made for was closed, or closed and
+ * opened again (a format renegotiation does exactly that).  It must neither
+ * start a handle that is gone nor the next stream's handle, so it keeps its
+ * own copy of the handle and of the open generation and checks both, under
+ * stream_lock, before it touches anything.
+ */
+struct pw_pal_starter_arg {
+    struct pw_userdata  *udata;
+    pal_stream_handle_t *handle;
+    uint32_t            gen;
+};
+
+/* caller holds udata->stream_lock */
+static bool pw_pal_starter_current(const struct pw_pal_starter_arg *a)
+{
+    return a->udata->stream_handle == a->handle &&
+           a->udata->open_gen == a->gen &&
+           !a->udata->stop_requested;
+}
 
 static void *pw_pal_starter_thread(void *arg)
 {
-    struct pw_userdata *udata = arg;
+    struct pw_pal_starter_arg *a = arg;
+    struct pw_userdata *udata = a->udata;
+    pal_device_id_t reset_ids[MAX_DEVICES];
+    uint32_t reset_n = 0;
+    bool current;
     int rc;
 
+    pthread_mutex_lock(&udata->stream_lock);
+    current = pw_pal_starter_current(a);
+    pthread_mutex_unlock(&udata->stream_lock);
+    if (!current) {
+        pw_log_info("starter thread: the stream was closed before it could be started");
+        goto out;
+    }
+
     pw_log_info("starter thread: calling pal_stream_start");
-    rc = pal_stream_start(udata->stream_handle);
+    rc = pal_stream_start(a->handle);
     if (rc == 0)
         rc = pw_pal_set_aac_decoder_config(udata);
     if (rc != 0) {
         pw_log_error("starter thread: PAL stream startup failed %d", rc);
-        close_pal_stream(udata);
-        return NULL;
+        pthread_mutex_lock(&udata->stream_lock);
+        current = pw_pal_starter_current(a);
+        pthread_mutex_unlock(&udata->stream_lock);
+        if (current)
+            close_pal_stream(udata);
+        goto out;
     }
-    if (udata->stop_requested)
-        return NULL;
 
-    pw_pal_set_volume(udata, 1.0);
+    /*
+     * A route may have changed while pal_stream_start() was running.  Apply
+     * it before the stream is declared ready.  stream_ready is set under the
+     * lock, so a switch is either seen here or applied directly afterwards.
+     * If the stream was closed meanwhile there is nothing left to configure.
+     */
+    pthread_mutex_lock(&udata->stream_lock);
+    if (!pw_pal_starter_current(a)) {
+        pthread_mutex_unlock(&udata->stream_lock);
+        pw_log_info("starter thread: the stream was closed while it was starting");
+        goto out;
+    }
+    /* the volume that was set while the node was idle or the stream was starting */
+    pw_pal_apply_volume_locked(udata);
     pw_log_debug("starter thread: PAL stream started and configured");
-
+    if (udata->switch_pending) {
+        udata->switch_pending = false;
+        if (pw_pal_apply_devices_locked(udata) != 0) {
+            reset_n = udata->active_no_of_devices;
+            memcpy(reset_ids, udata->active_device_id, sizeof(reset_ids));
+        }
+    }
     /* volume set must happen after stream is started */
     __sync_synchronize();
     udata->stream_ready = true;
+    pthread_mutex_unlock(&udata->stream_lock);
+
+    if (reset_n)
+        pw_pal_card_node_devices_reset(pw_context_get_main_loop(udata->context),
+                udata->card_binding, reset_ids, reset_n);
+out:
+    free(a);
     return NULL;
 }
 
@@ -442,6 +598,12 @@ static void pw_pal_destroy_stream(void *d)
 
     spa_hook_remove(&udata->stream_listener);
     udata->stream = NULL;
+    /*
+     * pw_stream_new() gave the stream ownership of stream_props and the stream
+     * frees them as it goes away.  Forget them here, or pw_pal_userdata_destroy()
+     * frees them a second time and PipeWire aborts when it stops.
+     */
+    udata->stream_props = NULL;
 }
 
 static int32_t pa_pal_out_cb(pal_stream_handle_t *stream_handle,
@@ -457,25 +619,136 @@ static int32_t pa_pal_out_cb(pal_stream_handle_t *stream_handle,
 
     return 0;
 }
-static void pw_pal_set_volume (struct pw_userdata *udata, float gain)
+/*
+ * The gain PAL applies to the stream: 0.0 is silence and 1.0 is no
+ * attenuation.  It is sent the way the PulseAudio plugin sends it: one value
+ * for all channels, the loudest of the channel volumes (PAL averages the
+ * first two values of a stereo stream anyway).  The values of Props are
+ * linear amplitudes, which is what PipeWire's own software volume would have
+ * applied.  PAL cannot amplify, so anything above 1.0 is limited.
+ */
+static float pw_pal_node_gain(const struct pw_userdata *udata)
 {
-    int rc = 0, i;
-    uint32_t channel_mask = 1;
-    uint32_t no_vol_pair = udata->stream_attributes->out_media_config.ch_info.channels;
-    struct pal_volume_data *volume = (struct pal_volume_data *)malloc(sizeof(uint32_t) +
-        (sizeof(struct pal_channel_vol_kv) * (no_vol_pair)));
-    for (i = 0; i < no_vol_pair; i++)
-        channel_mask = (channel_mask | udata->stream_attributes->out_media_config.ch_info.ch_map[i]);
-    channel_mask = (channel_mask << 1);
-    if (volume) {
-        volume->no_of_volpair = no_vol_pair;
-        for (i = 0; i < no_vol_pair; i++) {
-            volume->volume_pair[i].channel_mask = channel_mask;
-            volume->volume_pair[i].vol = gain;
-        }
-        rc = pal_stream_set_volume(udata->stream_handle, volume);
-        free(volume);
+    float peak = 1.0f;
+    uint32_t i;
+
+    if (udata->vol_mute)
+        return 0.0f;
+    if (udata->vol_n_ch > 0) {
+        peak = 0.0f;
+        for (i = 0; i < udata->vol_n_ch; i++)
+            peak = SPA_MAX(peak, udata->vol_ch[i]);
     }
+    return SPA_CLAMPF(peak * udata->vol_master, 0.0f, 1.0f);
+}
+
+/*
+ * Send the volume of the node to the PAL stream.  The caller holds
+ * stream_lock and the stream has been started: either this is the starter
+ * thread, which has just returned from pal_stream_start(), or stream_ready is
+ * set.  Does nothing when no volume has been set, so PAL keeps the volume
+ * it has.
+ */
+static int pw_pal_apply_volume_locked(struct pw_userdata *udata)
+{
+    struct pal_volume_data *volume;
+    const struct pal_channel_info *ch;
+    uint32_t no_vol_pair, channel_mask = 1, i;
+    float gain;
+    int rc;
+
+    if (!udata->vol_set || !udata->isplayback || udata->is_sva ||
+        udata->stream_handle == NULL || udata->stream_attributes == NULL)
+        return 0;
+
+    ch = &udata->stream_attributes->out_media_config.ch_info;
+    no_vol_pair = SPA_MIN((uint32_t)ch->channels, (uint32_t)SPA_N_ELEMENTS(ch->ch_map));
+    if (no_vol_pair == 0)
+        return 0;
+
+    volume = calloc(1, sizeof(uint32_t) + sizeof(struct pal_channel_vol_kv) * no_vol_pair);
+    if (volume == NULL)
+        return -ENOMEM;
+
+    for (i = 0; i < no_vol_pair; i++)
+        channel_mask |= ch->ch_map[i];
+    channel_mask <<= 1;
+
+    gain = pw_pal_node_gain(udata);
+    volume->no_of_volpair = no_vol_pair;
+    for (i = 0; i < no_vol_pair; i++) {
+        volume->volume_pair[i].channel_mask = channel_mask;
+        volume->volume_pair[i].vol = gain;
+    }
+    rc = pal_stream_set_volume(udata->stream_handle, volume);
+    free(volume);
+
+    if (rc != 0)
+        pw_log_warn("node '%s': PAL refused the volume %.3f: %d",
+                udata->stream_props ? pw_properties_get(udata->stream_props, PW_KEY_NODE_NAME) : "",
+                gain, rc);
+    else
+        pw_log_info("node '%s': PAL volume %.3f%s",
+                udata->stream_props ? pw_properties_get(udata->stream_props, PW_KEY_NODE_NAME) : "",
+                gain, udata->vol_mute ? " (muted)" : "");
+    return rc;
+}
+
+/*
+ * Take volume, mute and channelVolumes out of a Props object and keep them.
+ * Whatever the object does not mention stays as it was.  The caller holds
+ * stream_lock.  Returns true when something was set.
+ */
+static bool pw_pal_volume_store_locked(struct pw_userdata *udata, const struct spa_pod *props)
+{
+    const struct spa_pod_prop *p;
+    bool seen = false;
+
+    SPA_POD_OBJECT_FOREACH((const struct spa_pod_object *)props, p) {
+        switch (p->key) {
+        case SPA_PROP_volume:
+            if (spa_pod_get_float(&p->value, &udata->vol_master) == 0)
+                seen = true;
+            break;
+        case SPA_PROP_mute:
+            if (spa_pod_get_bool(&p->value, &udata->vol_mute) == 0)
+                seen = true;
+            break;
+        case SPA_PROP_channelVolumes: {
+            uint32_t n = spa_pod_copy_array(&p->value, SPA_TYPE_Float,
+                    udata->vol_ch, SPA_N_ELEMENTS(udata->vol_ch));
+            if (n > 0) {
+                udata->vol_n_ch = n;
+                seen = true;
+            }
+            break;
+        }
+        }
+    }
+    if (seen)
+        udata->vol_set = true;
+    return seen;
+}
+
+/*
+ * A volume was set on a playback node: keep it for the next stream and, when
+ * a stream is running, hand it to PAL for that stream.  Returns 0 or the PAL
+ * error of a stream that is running.  Capture nodes and Voice UI nodes have
+ * no PAL volume and keep PipeWire's own.
+ */
+static int pw_pal_volume_set(struct pw_userdata *udata, const struct spa_pod *props)
+{
+    int rc = 0;
+
+    if (!udata->isplayback || udata->is_sva)
+        return 0;
+
+    pthread_mutex_lock(&udata->stream_lock);
+    if (pw_pal_volume_store_locked(udata, props) &&
+        udata->stream_handle != NULL && udata->stream_ready)
+        rc = pw_pal_apply_volume_locked(udata);
+    pthread_mutex_unlock(&udata->stream_lock);
+    return rc;
 }
 
 
@@ -1289,6 +1562,7 @@ static int close_pal_stream(struct pw_userdata *udata)
         return 0;
     }
 
+    pthread_mutex_lock(&udata->stream_lock);
     if (udata->stream_handle) {
         pw_log_debug("closing PAL stream handle=%p offload=%d",
                 udata->stream_handle, udata->is_offload);
@@ -1320,27 +1594,329 @@ static int close_pal_stream(struct pw_userdata *udata)
         if (rc)
             pw_log_error("could not close sink handle %p, error %d", udata->stream_handle, rc);
         udata->stream_handle = NULL;
+        udata->switch_pending = false;
     }
     else
-        return 0;
+        rc = 0;
+    pthread_mutex_unlock(&udata->stream_lock);
 
     return rc;
 }
+/*
+ * PCM format of the client, as PAL wants it.
+ *
+ * The sink and source nodes offer these formats (rate, channels and sample
+ * format are the client's choice within what is listed) so that the client's
+ * own adapter has nothing to convert, and the PAL stream is opened with
+ * exactly the negotiated values.  Rate conversion and channel mixing then
+ * happen in the DSP graph that PAL builds, not in PipeWire.
+ *
+ * PAL has no float format, so float clients still get their samples
+ * converted to one of these integer formats by the client's adapter.  That
+ * conversion does not touch rate or channels.
+ */
+#define PW_PAL_MAX_PCM_CHANNELS 8
+
+static const struct {
+    uint32_t        spa_format;
+    uint32_t        bit_width;
+    pal_audio_fmt_t pal_format;
+} pw_pal_pcm_formats[] = {
+    { SPA_AUDIO_FORMAT_S16_LE,    16, PAL_AUDIO_FMT_PCM_S16_LE  },
+    { SPA_AUDIO_FORMAT_S24_LE,    24, PAL_AUDIO_FMT_PCM_S24_3LE },  /* packed, 3 bytes */
+    { SPA_AUDIO_FORMAT_S24_32_LE, 24, PAL_AUDIO_FMT_PCM_S24_LE  },  /* 24 bits in 32 */
+    { SPA_AUDIO_FORMAT_S32_LE,    32, PAL_AUDIO_FMT_PCM_S32_LE  },
+};
+
+static const uint32_t pw_pal_pcm_rates[] = {
+    8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000,
+    88200, 96000, 176400, 192000,
+};
+
+/* positions to assume when the client did not give any, per channel count */
+static const uint32_t pw_pal_default_layout[PW_PAL_MAX_PCM_CHANNELS][PW_PAL_MAX_PCM_CHANNELS] = {
+    { SPA_AUDIO_CHANNEL_MONO },
+    { SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR },
+    { SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR, SPA_AUDIO_CHANNEL_FC },
+    { SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR, SPA_AUDIO_CHANNEL_RL, SPA_AUDIO_CHANNEL_RR },
+    { SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR, SPA_AUDIO_CHANNEL_FC, SPA_AUDIO_CHANNEL_RL,
+      SPA_AUDIO_CHANNEL_RR },
+    { SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR, SPA_AUDIO_CHANNEL_FC, SPA_AUDIO_CHANNEL_LFE,
+      SPA_AUDIO_CHANNEL_RL, SPA_AUDIO_CHANNEL_RR },
+    { SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR, SPA_AUDIO_CHANNEL_FC, SPA_AUDIO_CHANNEL_LFE,
+      SPA_AUDIO_CHANNEL_RC, SPA_AUDIO_CHANNEL_SL, SPA_AUDIO_CHANNEL_SR },
+    { SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR, SPA_AUDIO_CHANNEL_FC, SPA_AUDIO_CHANNEL_LFE,
+      SPA_AUDIO_CHANNEL_RL, SPA_AUDIO_CHANNEL_RR, SPA_AUDIO_CHANNEL_SL, SPA_AUDIO_CHANNEL_SR },
+};
+
+static size_t pw_stream_get_buffer_size(struct pw_userdata *udata,
+        struct pal_media_config spec, pal_stream_type_t type);
+static int pw_pal_get_frame_size(const struct spa_audio_info_raw *audio_info);
+
+static bool pw_pal_lookup_pcm_format(uint32_t spa_format, uint32_t *bit_width,
+        pal_audio_fmt_t *pal_format)
+{
+    size_t i;
+
+    for (i = 0; i < SPA_N_ELEMENTS(pw_pal_pcm_formats); i++) {
+        if (pw_pal_pcm_formats[i].spa_format != spa_format)
+            continue;
+        if (bit_width)
+            *bit_width = pw_pal_pcm_formats[i].bit_width;
+        if (pal_format)
+            *pal_format = pw_pal_pcm_formats[i].pal_format;
+        return true;
+    }
+    return false;
+}
+
+/* PAL channel id for a PipeWire channel position, 0 if PAL has none */
+static uint8_t pw_pal_channel_to_pal(uint32_t spa_channel)
+{
+    switch (spa_channel) {
+    case SPA_AUDIO_CHANNEL_MONO:
+    case SPA_AUDIO_CHANNEL_FL:   return PAL_CHMAP_CHANNEL_FL;
+    case SPA_AUDIO_CHANNEL_FR:   return PAL_CHMAP_CHANNEL_FR;
+    case SPA_AUDIO_CHANNEL_FC:   return PAL_CHMAP_CHANNEL_C;
+    case SPA_AUDIO_CHANNEL_LFE:  return PAL_CHMAP_CHANNEL_LFE;
+    case SPA_AUDIO_CHANNEL_LFE2: return PAL_CHMAP_CHANNEL_LFE2;
+    case SPA_AUDIO_CHANNEL_RL:   return PAL_CHMAP_CHANNEL_LB;
+    case SPA_AUDIO_CHANNEL_RR:   return PAL_CHMAP_CHANNEL_RB;
+    case SPA_AUDIO_CHANNEL_RC:   return PAL_CHMAP_CHANNEL_RC;
+    case SPA_AUDIO_CHANNEL_SL:   return PAL_CHMAP_CHANNEL_LS;
+    case SPA_AUDIO_CHANNEL_SR:   return PAL_CHMAP_CHANNEL_RS;
+    case SPA_AUDIO_CHANNEL_FLC:  return PAL_CHMAP_CHANNEL_FLC;
+    case SPA_AUDIO_CHANNEL_FRC:  return PAL_CHMAP_CHANNEL_FRC;
+    case SPA_AUDIO_CHANNEL_TC:   return PAL_CHMAP_CHANNEL_TC;
+    case SPA_AUDIO_CHANNEL_TFL:  return PAL_CHMAP_CHANNEL_TFL;
+    case SPA_AUDIO_CHANNEL_TFC:  return PAL_CHMAP_CHANNEL_TFC;
+    case SPA_AUDIO_CHANNEL_TFR:  return PAL_CHMAP_CHANNEL_TFR;
+    case SPA_AUDIO_CHANNEL_TRL:  return PAL_CHMAP_CHANNEL_TBL;
+    case SPA_AUDIO_CHANNEL_TRR:  return PAL_CHMAP_CHANNEL_TBR;
+    default:                     return 0;
+    }
+}
+
+/*
+ * Channel map for the negotiated format.  The client's positions are used
+ * when they are all ones PAL knows; otherwise the usual layout for that
+ * channel count.
+ */
+static void pw_pal_fill_channel_map(const struct spa_audio_info_raw *raw,
+        struct pal_channel_info *ci)
+{
+    const uint32_t *pos = raw->position;
+    bool use_default = (raw->flags & SPA_AUDIO_FLAG_UNPOSITIONED) != 0;
+    uint32_t i;
+
+    for (i = 0; !use_default && i < raw->channels; i++)
+        if (pw_pal_channel_to_pal(pos[i]) == 0)
+            use_default = true;
+    if (use_default)
+        pos = pw_pal_default_layout[raw->channels - 1];
+
+    memset(ci, 0, sizeof(*ci));
+    ci->channels = raw->channels;
+    for (i = 0; i < raw->channels; i++)
+        ci->ch_map[i] = pw_pal_channel_to_pal(pos[i]);
+}
+
+/*
+ * What the node offers to its peer.  Every field the configuration did not
+ * pin is a choice, so the peer's format is accepted as it is.  The first
+ * value of a choice is the preferred one, used when the peer has no opinion.
+ *
+ * Where this node is the input port (a sink), the client's own adapter
+ * is the output port and offers the client's format first, so plain choices
+ * are enough: the client's rate, channels and format are matched first and,
+ * when this node can take them, they are the ones that are used.
+ *
+ * Where this node is the output port (a source), PipeWire takes the
+ * output's offer, replaces every choice in it by its first value and tries
+ * that against the client.  Those first values would win over the client's,
+ * and the client's adapter would convert to them.  The choices of a source
+ * are therefore marked SPA_POD_PROP_FLAG_DONT_FIXATE, which keeps them
+ * choices so that the client's values are matched.
+ *
+ * Such an offer has nothing fixed in it, and WirePlumber, which fixates the
+ * node's formats to configure it, would put an empty Format (no channels) on
+ * the idle node and the first client's adapter would refuse it.  A source
+ * therefore offers a second format, the fixed default (see
+ * pw_pal_build_pcm_default_format), which WirePlumber takes.  It is last, so
+ * PipeWire only falls back to it when the client matches nothing else.
+ */
+static const struct spa_pod *pw_pal_build_pcm_enum_format(struct spa_pod_builder *b,
+        uint32_t id, const struct pw_userdata *udata)
+{
+    const struct spa_audio_info_raw *def = &udata->info;
+    struct spa_pod_frame f[2];
+    uint32_t def_format = SPA_AUDIO_FORMAT_S16_LE;
+    size_t i;
+
+    if (pw_pal_lookup_pcm_format(def->format, NULL, NULL))
+        def_format = def->format;
+
+    spa_pod_builder_push_object(b, &f[0], SPA_TYPE_OBJECT_Format, id);
+    spa_pod_builder_add(b,
+            SPA_FORMAT_mediaType,    SPA_POD_Id(SPA_MEDIA_TYPE_audio),
+            SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+            0);
+
+    spa_pod_builder_prop(b, SPA_FORMAT_AUDIO_format,
+            (!udata->isplayback && !udata->pin_format) ? SPA_POD_PROP_FLAG_DONT_FIXATE : 0);
+    if (udata->pin_format) {
+        spa_pod_builder_id(b, def->format);
+    } else {
+        spa_pod_builder_push_choice(b, &f[1], SPA_CHOICE_Enum, 0);
+        spa_pod_builder_id(b, def_format);
+        for (i = 0; i < SPA_N_ELEMENTS(pw_pal_pcm_formats); i++)
+            spa_pod_builder_id(b, pw_pal_pcm_formats[i].spa_format);
+        spa_pod_builder_pop(b, &f[1]);
+    }
+
+    spa_pod_builder_prop(b, SPA_FORMAT_AUDIO_rate,
+            (!udata->isplayback && !udata->pin_rate) ? SPA_POD_PROP_FLAG_DONT_FIXATE : 0);
+    if (udata->pin_rate) {
+        spa_pod_builder_int(b, def->rate);
+    } else {
+        spa_pod_builder_push_choice(b, &f[1], SPA_CHOICE_Enum, 0);
+        spa_pod_builder_int(b, def->rate);
+        for (i = 0; i < SPA_N_ELEMENTS(pw_pal_pcm_rates); i++)
+            spa_pod_builder_int(b, pw_pal_pcm_rates[i]);
+        spa_pod_builder_pop(b, &f[1]);
+    }
+
+    spa_pod_builder_prop(b, SPA_FORMAT_AUDIO_channels,
+            (!udata->isplayback && !udata->pin_channels) ? SPA_POD_PROP_FLAG_DONT_FIXATE : 0);
+    if (udata->pin_channels) {
+        spa_pod_builder_int(b, def->channels);
+        spa_pod_builder_prop(b, SPA_FORMAT_AUDIO_position, 0);
+        spa_pod_builder_array(b, sizeof(uint32_t), SPA_TYPE_Id,
+                def->channels, def->position);
+    } else {
+        spa_pod_builder_push_choice(b, &f[1], SPA_CHOICE_Range, 0);
+        spa_pod_builder_int(b, SPA_CLAMP(def->channels, 1, PW_PAL_MAX_PCM_CHANNELS));
+        spa_pod_builder_int(b, 1);
+        spa_pod_builder_int(b, PW_PAL_MAX_PCM_CHANNELS);
+        spa_pod_builder_pop(b, &f[1]);
+    }
+
+    return spa_pod_builder_pop(b, &f[0]);
+}
+
+/* The node's own default as one fixed format; see above for why a source offers it. */
+static const struct spa_pod *pw_pal_build_pcm_default_format(struct spa_pod_builder *b,
+        uint32_t id, const struct pw_userdata *udata)
+{
+    struct spa_audio_info_raw def = udata->info;
+
+    if (!pw_pal_lookup_pcm_format(def.format, NULL, NULL))
+        def.format = SPA_AUDIO_FORMAT_S16_LE;
+    if (def.channels < 1 || def.channels > PW_PAL_MAX_PCM_CHANNELS) {
+        def.channels = SPA_CLAMP(def.channels, 1, PW_PAL_MAX_PCM_CHANNELS);
+        SPA_FLAG_SET(def.flags, SPA_AUDIO_FLAG_UNPOSITIONED);
+    }
+    return spa_format_audio_raw_build(b, id, &def);
+}
+
+/*
+ * Fill the PAL media config from the format that was negotiated, and size
+ * the buffers for it.  The caller holds stream_lock and calls this right
+ * before pal_stream_open(), so the stream is always opened with the format
+ * that is current at that moment, whichever thread opens it.
+ */
+static int pw_pal_apply_negotiated_format(struct pw_userdata *udata)
+{
+    const struct spa_audio_info_raw *raw = &udata->format.info.raw;
+    struct pal_media_config *mc;
+    uint32_t bit_width;
+    pal_audio_fmt_t pal_format;
+    int frame_size;
+
+    if (!udata->follow_format ||
+        udata->format.media_type != SPA_MEDIA_TYPE_audio ||
+        udata->format.media_subtype != SPA_MEDIA_SUBTYPE_raw)
+        return 0;
+
+    if (!pw_pal_lookup_pcm_format(raw->format, &bit_width, &pal_format) ||
+        raw->rate == 0 || raw->channels == 0 || raw->channels > PW_PAL_MAX_PCM_CHANNELS) {
+        pw_log_error("negotiated format not supported by PAL: format %u, %u Hz, %u channel(s)",
+                raw->format, raw->rate, raw->channels);
+        return -EINVAL;
+    }
+    frame_size = pw_pal_get_frame_size(raw);
+    if (frame_size <= 0)
+        return -EINVAL;
+
+    mc = udata->isplayback ? &udata->stream_attributes->out_media_config :
+                             &udata->stream_attributes->in_media_config;
+    mc->sample_rate = raw->rate;
+    mc->bit_width   = bit_width;
+    mc->aud_fmt_id  = pal_format;
+    pw_pal_fill_channel_map(raw, &mc->ch_info);
+
+    udata->frame_size = frame_size;
+    if (udata->isplayback)
+        udata->sink_buf_size = pw_stream_get_buffer_size(udata, *mc, udata->stream_type);
+    else
+        udata->source_buf_size = PW_DEFAULT_CAPTURE_QUANTUM_FRAMES * udata->frame_size;
+
+    return 0;
+}
+
 static void pw_pal_stream_start(struct pw_userdata *udata)
 {
     int rc = 0;
     pal_buffer_config_t out_buf_cfg, in_buf_cfg;
+    struct pw_pal_starter_arg *sa;
+    pal_stream_handle_t *open_handle;
+    uint32_t open_gen;
     udata->pal_ready = false;
     udata->pal_wait_logged = false;
 
+    /*
+     * Open with the devices of the current route.  Under the lock so that a
+     * route change sees either no stream (and only records the devices) or a
+     * stream that is marked as starting (and defers the switch).
+     */
+    pthread_mutex_lock(&udata->stream_lock);
+    rc = pw_pal_apply_negotiated_format(udata);
+    if (rc) {
+        pthread_mutex_unlock(&udata->stream_lock);
+        pw_log_error("Could not set up the PAL stream format %d", rc);
+        goto exit;
+    }
     rc = pal_stream_open(udata->stream_attributes, udata->no_of_devices, udata->pal_device,
          0, NULL, pa_pal_out_cb, (uint64_t)udata, &udata->stream_handle);
 
     if (rc) {
         udata->stream_handle = NULL;
+        pthread_mutex_unlock(&udata->stream_lock);
         pw_log_error("Could not open output stream %d", rc);
         goto exit;
     }
+    udata->active_no_of_devices = udata->no_of_devices;
+    memcpy(udata->active_device_id, udata->pal_device_id, sizeof(udata->active_device_id));
+    udata->switch_pending = false;
+    open_gen = ++udata->open_gen;
+    open_handle = udata->stream_handle;
+    {
+        const struct pal_media_config *mc = udata->isplayback ?
+                &udata->stream_attributes->out_media_config :
+                &udata->stream_attributes->in_media_config;
+
+        pw_log_info("%s: pal_stream_open: stream type %d, %u device(s), first PAL device id %u, "
+                "%u Hz, %u channel(s), %u bit (PAL format 0x%x)",
+                udata->stream_props ? pw_properties_get(udata->stream_props, PW_KEY_NODE_NAME) : "",
+                (int)udata->stream_attributes->type, udata->no_of_devices,
+                udata->pal_device_id[0], mc->sample_rate, (unsigned)mc->ch_info.channels,
+                mc->bit_width, (unsigned)mc->aud_fmt_id);
+    }
+    if (udata->isplayback) {
+        udata->stream_ready   = false;
+        udata->stop_requested = false;
+    }
+    pthread_mutex_unlock(&udata->stream_lock);
 
     rc = pw_pal_set_aac_decoder_config(udata);
     if (rc < 0)
@@ -1376,8 +1952,21 @@ static void pw_pal_stream_start(struct pw_userdata *udata)
         udata->stream_ready   = false;
         udata->stop_requested = false;
         __sync_synchronize();
-        pthread_create(&udata->starter_thread, NULL,
-                       pw_pal_starter_thread, udata);
+        sa = calloc(1, sizeof(*sa));
+        if (!sa) {
+            rc = -ENOMEM;
+            goto cleanup;
+        }
+        sa->udata = udata;
+        sa->handle = open_handle;
+        sa->gen = open_gen;
+        if (pthread_create(&udata->starter_thread, NULL,
+                           pw_pal_starter_thread, sa) != 0) {
+            free(sa);
+            pw_log_error("could not create the starter thread");
+            rc = -EAGAIN;
+            goto cleanup;
+        }
         /* detach: thread cleans itself up, we never join on main thread */
         pthread_detach(udata->starter_thread);
         pw_log_info("playback starter thread launched (detached)");
@@ -1661,6 +2250,12 @@ static void pw_pal_change_stream_param(void *data, uint32_t id, const struct spa
         }
         return;
     }
+    if (id == SPA_PARAM_Props) {
+        /* volume and mute written on the node (wpctl, pactl, pw-cli) */
+        if (spa_pod_is_object_type(param, SPA_TYPE_OBJECT_Props))
+            pw_pal_volume_set(udata, param);
+        return;
+    }
     if (id == SPA_PARAM_Format)
     {
         if (udata->stream_handle != NULL)
@@ -1669,7 +2264,30 @@ static void pw_pal_change_stream_param(void *data, uint32_t id, const struct spa
             return;
         if (udata->format.media_type == SPA_MEDIA_TYPE_audio &&
             udata->format.media_subtype == SPA_MEDIA_SUBTYPE_raw) {
-            spa_format_audio_raw_parse(param, &udata->format.info.raw);
+            if (spa_format_audio_raw_parse(param, &udata->format.info.raw) < 0) {
+                pw_log_error("can't parse the negotiated audio format");
+                return;
+            }
+            /*
+             * The offer's choices are not fixated (see
+             * pw_pal_build_pcm_enum_format), so the format that
+             * WirePlumber puts on an idle node has nothing in it.  The
+             * real format arrives with the link.
+             */
+            if (udata->follow_format &&
+                (udata->format.info.raw.format == SPA_AUDIO_FORMAT_UNKNOWN ||
+                 udata->format.info.raw.rate == 0 ||
+                 udata->format.info.raw.channels == 0)) {
+                pw_log_debug("%s: no fixed format yet",
+                        udata->stream_props ? pw_properties_get(udata->stream_props, PW_KEY_NODE_NAME) : "");
+                return;
+            }
+            pw_log_info("%s: negotiated format %s, %u Hz, %u channel(s)%s",
+                    udata->stream_props ? pw_properties_get(udata->stream_props, PW_KEY_NODE_NAME) : "",
+                    spa_debug_type_find_short_name(spa_type_audio_format,
+                            udata->format.info.raw.format),
+                    udata->format.info.raw.rate, udata->format.info.raw.channels,
+                    udata->follow_format ? ", PAL stream opens with it" : "");
         } else {
             if (spa_format_audio_parse(param, &udata->format) < 0)
                 return;
@@ -1787,8 +2405,13 @@ static int pw_pal_create_stream(struct pw_userdata *udata)
                         SPA_PARAM_BUFFERS_stride,  SPA_POD_Int(udata->frame_size));
     }
 
-    if (udata->stream == NULL)
-        return -errno;
+    if (udata->stream == NULL) {
+        int err = -errno;
+
+        /* pw_stream_new() frees the properties also when it fails */
+        udata->stream_props = NULL;
+        return err;
+    }
 
     pw_stream_add_listener(udata->stream,
             &udata->stream_listener,
@@ -1819,6 +2442,12 @@ static int pw_pal_create_stream(struct pw_userdata *udata)
                         SPA_AUDIO_AAC_STREAM_FORMAT_RAW,
                         udata->codec_sample_rate, udata->codec_channels,
                         udata->codec_bit_rate);
+    } else if (udata->follow_format) {
+        params[n_params++] = pw_pal_build_pcm_enum_format(&b,
+                        SPA_PARAM_EnumFormat, udata);
+        if (!udata->isplayback)
+            params[n_params++] = pw_pal_build_pcm_default_format(&b,
+                            SPA_PARAM_EnumFormat, udata);
     } else {
         params[n_params++] = spa_format_audio_raw_build(&b,
                         SPA_PARAM_EnumFormat, &udata->info);
@@ -1871,6 +2500,9 @@ static void doa_timer_set(struct pw_userdata *udata, bool enable);
 
 static void pw_pal_userdata_destroy(struct pw_userdata *udata)
 {
+    /* no route change may reach the node while it is torn down */
+    pw_pal_card_unbind_node(udata->card_binding);
+    udata->card_binding = NULL;
     close_pal_stream(udata);
     if (udata->sva_cfg.model_data) {
         free(udata->sva_cfg.model_data);
@@ -1895,7 +2527,7 @@ static void pw_pal_userdata_destroy(struct pw_userdata *udata)
         free(udata->stream_attributes);
         udata->stream_attributes = NULL;
     }
-    if (fcntl(udata->jack_fd, F_GETFD) != -1 || errno != EBADF)
+    if (udata->jack_fd >= 0)
         close(udata->jack_fd);
     if (udata->doa_timer) {
         doa_timer_set(udata, false);
@@ -1912,6 +2544,17 @@ static void pw_pal_userdata_destroy(struct pw_userdata *udata)
         pw_core_disconnect(udata->core);
     pw_properties_free(udata->stream_props);
     pw_properties_free(udata->props);
+    pthread_mutex_destroy(&udata->stream_lock);
+    /*
+     * Give the pal_init() reference back, now that this node has no PAL stream
+     * left.  The last reference makes PAL stop and join its own threads
+     * (ResourceManager::deinit).  Without it those threads are still running
+     * when the process exits, and the destructor of a static condition
+     * variable of PAL waits for them for ever: PipeWire then never finishes
+     * stopping and systemd has to kill it.
+     */
+    if (udata->pal_inited)
+        pal_deinit();
     free(udata);
 }
 
@@ -2047,6 +2690,30 @@ static size_t pw_stream_get_buffer_size(struct pw_userdata *udata, struct pal_me
 
         return (length/udata->frame_size) * udata->frame_size;
 }
+static void pw_pal_fill_device(struct pw_userdata *udata, uint32_t i, pal_device_id_t id)
+{
+    struct pal_device *dev = &udata->pal_device[i];
+
+    memset(dev, 0, sizeof(*dev));
+    dev->id = id;
+
+    if (!udata->is_sva) {
+        dev->config.sample_rate = 48000;
+        dev->config.bit_width = 16;
+        dev->config.ch_info.channels = 2;
+        dev->config.ch_info.ch_map[0] = PAL_CHMAP_CHANNEL_FL;
+        dev->config.ch_info.ch_map[1] = PAL_CHMAP_CHANNEL_FR;
+        dev->config.aud_fmt_id = PAL_AUDIO_FMT_PCM_S16_LE;
+    } else {
+        dev->config.sample_rate = PW_DEFAULT_SAMPLE_RATE;
+        dev->config.bit_width = SVA_BIT_WIDTH;
+        dev->config.ch_info.channels = PW_DEFAULT_SAMPLE_CHANNELS;
+        dev->config.ch_info.ch_map[0] = PAL_CHMAP_CHANNEL_FL;
+        dev->config.ch_info.ch_map[1] = PAL_CHMAP_CHANNEL_FR;
+        dev->config.aud_fmt_id = PAL_AUDIO_FMT_PCM_S16_LE;
+    }
+}
+
 static void pw_pal_fill_stream_info(struct pw_userdata *udata)
 {
     udata->stream_attributes = calloc(1, sizeof(struct pal_stream_attributes));
@@ -2121,27 +2788,11 @@ static void pw_pal_fill_stream_info(struct pw_userdata *udata)
     }
 
     if (udata->pal_device) free(udata->pal_device);
-    udata->pal_device = calloc(udata->no_of_devices, sizeof(struct pal_device));
+    /* room for the largest route, so a later route change never reallocates */
+    udata->pal_device = calloc(MAX_DEVICES, sizeof(struct pal_device));
 
-    for (int i = 0; i < udata->no_of_devices; i++) {
-        udata->pal_device[i].id = udata->pal_device_id[i];
-        
-        if (!udata->is_sva) {
-            udata->pal_device[i].config.sample_rate = 48000;
-            udata->pal_device[i].config.bit_width = 16;
-            udata->pal_device[i].config.ch_info.channels = 2;
-            udata->pal_device[i].config.ch_info.ch_map[0] = PAL_CHMAP_CHANNEL_FL;
-            udata->pal_device[i].config.ch_info.ch_map[1] = PAL_CHMAP_CHANNEL_FR;
-            udata->pal_device[i].config.aud_fmt_id = PAL_AUDIO_FMT_PCM_S16_LE;
-        } else {
-            udata->pal_device[i].config.sample_rate = PW_DEFAULT_SAMPLE_RATE;
-            udata->pal_device[i].config.bit_width = SVA_BIT_WIDTH;
-            udata->pal_device[i].config.ch_info.channels = PW_DEFAULT_SAMPLE_CHANNELS;
-            udata->pal_device[i].config.ch_info.ch_map[0] = PAL_CHMAP_CHANNEL_FL;
-            udata->pal_device[i].config.ch_info.ch_map[1] = PAL_CHMAP_CHANNEL_FR;
-            udata->pal_device[i].config.aud_fmt_id = PAL_AUDIO_FMT_PCM_S16_LE;
-        }
-    }
+    for (uint32_t i = 0; i < udata->no_of_devices; i++)
+        pw_pal_fill_device(udata, i, udata->pal_device_id[i]);
 }
 
 static inline bool pw_stream_is_running(struct pw_userdata *udata)
@@ -2481,49 +3132,7 @@ static void on_jack_event(void *userdata, int fd, uint32_t mask)
 
 static int jack_open_fd(struct pw_userdata *udata)
 {
-    int ret = 0;
-    DIR *d = opendir(DEV_INPUT_DIR);
-    if (d == NULL) {
-        pw_log_error("opendir() failed");
-        ret = -ENOENT;
-        goto exit;
-    }
-
-    struct dirent *dir;
-    while ((dir = readdir(d)) != NULL) {
-        /* Filter out non block devices and files that don't have
-           the right prefix. */
-        if (dir->d_type != DT_CHR ||
-                strncmp(FILE_PREFIX, dir->d_name,
-                    strlen(FILE_PREFIX)) != 0)
-            continue;
-
-        char filepath[512];
-        snprintf(filepath, sizeof(filepath), "%s/%s",
-            DEV_INPUT_DIR, dir->d_name);
-        int fd = open(filepath, O_RDONLY);
-        if (fd < 0) {
-            pw_log_error("open() failed %s", filepath);
-            continue;
-        }
-
-        char name[256] = {0,};
-        ioctl(fd, EVIOCGNAME(sizeof(name)), name);
-
-        /* Search for the keyword in the input's name. */
-        if (strstr(name, udata->jack_name) != NULL) {
-            closedir(d);
-            return fd;
-        }
-
-        close(fd);
-    }
-
-    closedir(d);
-    ret = -EINVAL;
-exit:
-    pw_log_error("No jack input device found in %s", DEV_INPUT_DIR);
-    return ret;
+    return pw_pal_jack_open(udata->jack_name);
 }
 
 static int jack_register(struct pw_userdata *udata)
@@ -2552,6 +3161,103 @@ static int jack_register(struct pw_userdata *udata)
 exit:
     return ret;
 }
+
+/*
+ * Card callbacks.  They run on the main loop.
+ *
+ * The route decides which PAL devices a node uses.  It never decides the PAL
+ * stream type: that is fixed in stream_attributes when the stream is opened
+ * and comes from media.role / stream.props, not from the route.
+ */
+static int pw_pal_card_set_devices(void *data, const pal_device_id_t *ids, uint32_t n_ids)
+{
+    struct pw_userdata *udata = data;
+    int rc = 0;
+    uint32_t i;
+
+    if (n_ids == 0 || n_ids > MAX_DEVICES)
+        return -EINVAL;
+
+    pthread_mutex_lock(&udata->stream_lock);
+
+    if (pw_pal_devices_equal(ids, n_ids, udata->pal_device_id, udata->no_of_devices))
+        goto out;
+
+    udata->no_of_devices = n_ids;
+    for (i = 0; i < n_ids; i++) {
+        udata->pal_device_id[i] = ids[i];
+        pw_pal_fill_device(udata, i, ids[i]);
+    }
+
+    if (udata->stream_handle == NULL) {
+        /* no PAL stream: the next open uses these devices */
+        pw_log_debug("route change without a PAL stream, devices kept for the next open");
+        goto out;
+    }
+    if (udata->isplayback && !udata->stream_ready) {
+        /* the starter thread is inside pal_stream_start(); do not wait for it
+         * on the main loop, it applies the switch when it is done */
+        udata->switch_pending = true;
+        pw_log_debug("route change while the stream is starting, deferred");
+        goto out;
+    }
+    rc = pw_pal_apply_devices_locked(udata);
+    if (rc)
+        rc = -EIO;
+out:
+    pthread_mutex_unlock(&udata->stream_lock);
+    return rc;
+}
+
+/*
+ * pipewire-pulse sends volume and mute of a device that belongs to a card
+ * through the Route param instead of the node.  They are treated like a
+ * write on the node: a playback node keeps them and sets them on its PAL
+ * stream, and the node's own Props follow, so that the node keeps reporting
+ * the value that was set (PipeWire's software volume does not apply it, see
+ * the node properties set in pipewire__module_init).  A capture node leaves the
+ * volume to PipeWire.
+ */
+static int pw_pal_card_set_props(void *data, const struct spa_pod *props)
+{
+    struct pw_userdata *udata = data;
+    const struct spa_pod_prop *p;
+    uint8_t buf[512];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+    struct spa_pod_frame f;
+    const struct spa_pod *pod;
+    if (!spa_pod_is_object_type(props, SPA_TYPE_OBJECT_Props))
+        return -EINVAL;
+    if (udata->stream == NULL)
+        return -EIO;
+
+    spa_pod_builder_push_object(&b, &f, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
+    SPA_POD_OBJECT_FOREACH((const struct spa_pod_object *)props, p) {
+        switch (p->key) {
+        case SPA_PROP_volume:
+        case SPA_PROP_mute:
+        case SPA_PROP_channelVolumes:
+            spa_pod_builder_prop(&b, p->key, 0);
+            spa_pod_builder_primitive(&b, &p->value);
+            break;
+        }
+    }
+    pod = spa_pod_builder_pop(&b, &f);
+    if (b.state.offset > b.size)
+        return -ENOSPC;
+
+    /*
+     * A volume that PAL refuses stays saved and is sent again when the stream
+     * starts; the route itself was switched, so that is no reason to fail it.
+     */
+    pw_pal_volume_set(udata, pod);
+    return pw_stream_set_param(udata->stream, SPA_PARAM_Props, pod);
+}
+
+static const struct pw_pal_card_node_ops pw_pal_card_ops = {
+    .set_devices = pw_pal_card_set_devices,
+    .set_props = pw_pal_card_set_props,
+};
 
 static bool pw_pal_codec_type_to_pal(const char *s, pal_audio_fmt_t *f, uint32_t *t) {
     if (!s) return false;
@@ -2584,7 +3290,7 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
     uint32_t id = pw_global_get_id(pw_impl_module_get_global(module));
     uint32_t pid = getpid();
     struct pw_userdata *udata;
-    const char *str, *value, *role;
+    const char *str, *value, *role, *card_name;
     int res = 0;
 
     PW_LOG_TOPIC_INIT(log_topic);
@@ -2592,6 +3298,9 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
     udata = calloc(1, sizeof(struct pw_userdata));
     if (udata == NULL)
         return -errno;
+    udata->jack_fd = -1;
+    udata->vol_master = 1.0f;
+    pthread_mutex_init(&udata->stream_lock, NULL);
     if (args == NULL)
         args = "";
 
@@ -2600,6 +3309,33 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
         res = -errno;
         pw_log_error( "can't create properties: %m");
         goto error;
+    }
+
+    /*
+     * A module with card.routes is the PAL card (the device that owns the
+     * routes), not a PAL node.  The nodes that follow bind to it by name.
+     */
+    if (pw_properties_get(props, "card.routes") != NULL) {
+        res = agm_init();
+        if (res == 0)
+            res = pal_init();
+        if (res != 0) {
+            pw_log_error("%s: agm/pal init failed: %d", __func__, res);
+            res = res < 0 ? res : -EIO;
+        } else {
+            /*
+             * The card keeps the pal_init() reference for as long as it lives
+             * and gives it back when its module is destroyed.  If it could not
+             * be created the reference is still ours.
+             */
+            res = pw_pal_card_module_init(module, props);
+            if (res < 0)
+                pal_deinit();
+        }
+        pw_properties_free(props);
+        pthread_mutex_destroy(&udata->stream_lock);
+        free(udata);
+        return res;
     }
     udata->props = props;
 
@@ -2622,6 +3358,7 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
         pw_log_error("%s: pal init failed\n", __func__);
         goto error;
     }
+    udata->pal_inited = true;
     if (pw_properties_get(props, PW_KEY_NODE_VIRTUAL) == NULL)
         pw_properties_set(props, PW_KEY_NODE_VIRTUAL, "true");
 
@@ -2710,8 +3447,19 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
     offload = pw_properties_get(udata->stream_props, "compress.offload");
     udata->is_offload = offload && strcmp(offload, "true") == 0;
 
-    if ((str = pw_properties_get(props, "jack-name")) != NULL)
-        snprintf(udata->jack_name, sizeof(udata->jack_name), "%s", str);
+    card_name = pw_properties_get(props, "card.name");
+    if (card_name != NULL && udata->is_sva) {
+        res = -EINVAL;
+        pw_log_error("a Voice UI node cannot be bound to a card");
+        goto error;
+    }
+
+    if ((str = pw_properties_get(props, "jack-name")) != NULL) {
+        if (card_name != NULL)
+            pw_log_warn("jack-name is ignored on a node bound to card '%s'", card_name);
+        else
+            snprintf(udata->jack_name, sizeof(udata->jack_name), "%s", str);
+    }
 
     pw_pal_set_props(udata, props, PW_KEY_AUDIO_RATE);
     pw_pal_set_props(udata, props, PW_KEY_AUDIO_CHANNELS);
@@ -2723,9 +3471,35 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
     pw_pal_set_props(udata, props, PW_KEY_NODE_VIRTUAL);
     pw_pal_set_props(udata, props, PW_KEY_MEDIA_CLASS);
 
+    if (udata->isplayback && !udata->is_sva) {
+        /*
+         * The volume of a playback node is applied by PAL.  The adapter of the
+         * stream would apply it a second time as software volume, so a node
+         * at 50 % would play at 25 %.  Clamping what it applies to unity keeps
+         * it out of the way and lets it go on storing and reporting the
+         * volume that was set, which is what clients read back.  Mute is
+         * left to it, as muting twice does no harm.
+         */
+        if (pw_properties_get(udata->stream_props, "channelmix.min-volume") == NULL)
+            pw_properties_set(udata->stream_props, "channelmix.min-volume", "1.0");
+        if (pw_properties_get(udata->stream_props, "channelmix.max-volume") == NULL)
+            pw_properties_set(udata->stream_props, "channelmix.max-volume", "1.0");
+    }
+
     pw_pal_fetch_audio_info(udata->stream_props, &udata->info);
+    udata->pin_rate     = pw_properties_get(udata->stream_props, PW_KEY_AUDIO_RATE) != NULL;
+    udata->pin_channels = pw_properties_get(udata->stream_props, PW_KEY_AUDIO_CHANNELS) != NULL;
+    udata->pin_format   = pw_properties_get(udata->stream_props, PW_KEY_AUDIO_FORMAT) != NULL;
+    udata->follow_format = !udata->is_sva && !udata->is_offload &&
+            !(udata->pin_rate && udata->pin_channels && udata->pin_format);
+    if (udata->follow_format)
+        pw_log_info("node '%s': the PAL stream opens with the format PipeWire negotiates "
+                "(fixed by the configuration: rate %s, channels %s, sample format %s)",
+                pw_properties_get(udata->stream_props, PW_KEY_NODE_NAME),
+                udata->pin_rate ? "yes" : "no", udata->pin_channels ? "yes" : "no",
+                udata->pin_format ? "yes" : "no");
     if (udata->is_sva) {
-        
+
         udata->frame_size    = SVA_FRAME_SIZE_BYTES; 
     } else if (!udata->is_offload) {
         udata->frame_size = pw_pal_get_frame_size(&udata->info);
@@ -2863,6 +3637,42 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
             pw_log_warn("SVA: No model path — waiting for runtime trigger via pw-voiceui");
         }
         return 0;   
+    }
+
+    if (card_name != NULL) {
+        uint32_t card_device, card_id;
+
+        /* the PAL devices come from the route that is active on the card */
+        card_device = pw_pal_get_u32(props, "card.profile.device", SPA_ID_INVALID);
+        if (card_device == SPA_ID_INVALID) {
+            res = -EINVAL;
+            pw_log_error("a node on card '%s' needs card.profile.device", card_name);
+            goto error;
+        }
+        udata->card_binding = pw_pal_card_bind_node(card_name, card_device,
+                udata->isplayback, &pw_pal_card_ops, udata,
+                udata->pal_device_id, &udata->no_of_devices, &card_id);
+        if (udata->card_binding == NULL) {
+            res = -errno;
+            if (res == -ENODEV) {
+                /*
+                 * The target does not have this device (pw-pal-targets.conf).
+                 * Not an error: the node is left out and PipeWire starts.
+                 */
+                pw_log_info("node '%s' is not created: card '%s' has no route "
+                        "for device %u on this target",
+                        pw_properties_get(props, PW_KEY_NODE_NAME), card_name,
+                        card_device);
+                res = 0;
+            }
+            goto error;
+        }
+        /* these two keys tie the node to the route of the card */
+        pw_properties_setf(udata->stream_props, PW_KEY_DEVICE_ID, "%u", card_id);
+        pw_properties_setf(udata->stream_props, "card.profile.device", "%u", card_device);
+        pw_log_info("node '%s' on card '%s' device %u, PAL device %u",
+                pw_properties_get(props, PW_KEY_NODE_NAME), card_name,
+                card_device, udata->pal_device_id[0]);
     }
 
     pw_pal_fill_stream_info(udata);
