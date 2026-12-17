@@ -54,6 +54,11 @@ that fixes only some of them follows the client for the rest. For example
   the system, and WirePlumber's own documentation says it breaks JACK
   applications and some patchbay tools. Enable it only on a system where that is
   acceptable.
+* In passthrough mode the PAL nodes have no convert node to hold a volume, so
+  the plugin publishes the volume, mute and channel volumes of every sink and
+  source node itself and `wpctl set-volume` works as in the default mode. The
+  Voice UI node has none: `wpctl status` shows `vol: 0.00` for it (see
+  docs/pal-card.md, "Volume and mute").
 * A node carries one format at a time. A second client that starts while
   another is playing on the same node is converted to the format already in
   use. If the graph has to change its rate for the second client, PipeWire

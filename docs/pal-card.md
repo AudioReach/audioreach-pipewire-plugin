@@ -202,19 +202,28 @@ that were on it to the best remaining route, each on its own.
 
 ## Volume and mute
 
-Every playback node keeps its own volume, mute and channel volumes for as long
-as the node lives, and PAL applies them to that node's stream:
+Every sink and every source node keeps its own volume, mute and channel
+volumes for as long as the node lives, and PAL applies them to that node's
+stream. The Voice UI node is the one exception (see the last bullet below):
 
-* **Saved.** A volume set while no stream is open (an idle sink) is kept. A
-  node that has never been given a volume sends nothing to PAL, which keeps
-  its own default; the plugin no longer sets 1.0 when a stream starts.
-* **Applied when the stream starts.** Right after `pal_stream_start()` returns,
-  and before the node is declared ready, the saved value is sent with
-  `pal_stream_set_volume()`. A volume that arrives while the stream is still
-  starting is picked up there too.
-* **Applied while it runs.** A volume set while a stream is open is sent to
-  that node's stream at once, under the node's `stream_lock`. Other nodes are
-  not touched; nothing is copied between nodes.
+* **Saved.** A volume set while no stream is open (an idle sink or source) is
+  kept. The
+  plugin sends no volume of its own: a new PAL stream runs at 1.0, and
+  nothing is sent after `pal_stream_start()` unless the volume asks for
+  something else.
+* **Applied when the stream starts.** Right after `pal_stream_start()` returns
+  (in the starter thread for a sink, in `pw_pal_stream_start()` for a source),
+  and before the node is declared ready, a saved volume that differs from 1.0
+  (a gain below 1.0, or mute) is sent with `pal_stream_set_volume()`. A
+  volume that arrives while the stream is still starting is picked up there
+  too. A saved gain of 1.0 is not sent: that is what PAL already has. This
+  matters because WirePlumber writes a volume to every node (1.0 for a node
+  that nobody has touched); that default does not reach PAL.
+* **Applied while it runs.** A volume set while a stream is open
+  (`wpctl set-volume`, `wpctl set-mute`) is sent to that node's stream at
+  once, under the node's `stream_lock`, also when it is 1.0, because the
+  stream may be at a lower volume. Other nodes are not touched; nothing is
+  copied between nodes.
 
 The volume is set from either place, both ending in the same code:
 
@@ -244,11 +253,47 @@ What PAL gets, and what stays with PipeWire:
   properties, unless the node configuration sets them), so the volume is
   not applied twice: without this a node at 50 % would play at 25 %. The adapter
   goes on storing and reporting the volume, so clients read back what they set.
-  Mute is applied by both, which does no harm.
+  Mute is applied by both, which does no harm. Capture nodes are not clamped:
+  see the next bullet.
+* PAL's volume is a calibration level chosen for playback (`VOLUME_LVL` in PAL's
+  `PayloadBuilder`, sixteen levels), and `pal_stream_set_volume()` itself does
+  not look at the direction of the stream. Whether a capture graph has a volume
+  calibration for it depends on the ACDB data of the product, and PAL reports no
+  error to the plugin when it has none. Source nodes are therefore sent the
+  volume exactly like sinks, but their adapter is left alone, so in dsp mode the
+  software volume of the convert node keeps working as before and is applied in
+  addition if PAL applies the volume too (a source at 50 % may then record at
+  25 %). With `51-pal-no-dsp.conf` there is no software volume and PAL is the
+  only place the volume is applied: if the capture graph has no calibration for
+  it, a source's volume reads back what was set and changes nothing in the audio.
+  This was not tried on hardware.
+* The node publishes its volume, mute and channel volumes as `Props` itself
+  (sinks and sources, not the Voice UI node, through the public
+  `pw_stream_update_params()`). It does so when the stream is created and again after every volume write,
+  because the stream does not keep a `Props` it was given. In the default dsp
+  mode the adapter's convert node already reports a volume, so the node then
+  shows two identical `Props` objects (the convert node's first, which is the
+  one `wpctl` reads). With `51-pal-no-dsp.conf` the adapter is in passthrough
+  mode and has no convert node, so this is the only `Props` the node has:
+  without it `wpctl status` showed `vol: 0.00` and `wpctl set-volume` did
+  nothing. The publication is queued to the next turn of the main loop
+  (`pw_loop_signal_event()`); done from inside the `param_changed` callback
+  the first write while a stream ran did not reach the convert node in dsp mode.
+* What the published `Props` hold: 1.0 for each channel until something is
+  written, then what was written. The number of `channelVolumes` is the one
+  last written (2 for `wpctl`), not the channel count of the stream, which does
+  not matter because PAL gets one gain for all channels. `wpctl` reads and writes
+  `channelVolumes` and ignores the master `volume`: `pw-cli set-param <node>
+  Props '{ volume: 0.5 }'` reaches PAL (as the master, times the loudest
+  channel) but `wpctl get-volume` does not show it.
 * PAL refusing a volume is logged (`PAL refused the volume ...`) and the volume
   stays saved. It does not fail a route change.
-* Capture nodes and the Voice UI node have no PAL volume and keep PipeWire's
-  software volume as before.
+* The Voice UI node (`pal_source_voice_ui`) has no volume of its own: it is a
+  keyword detection stream, `StreamSoundTrigger` has no `setVolume`, and the
+  node is not a normal capture. It keeps PipeWire's software volume as before.
+  With `51-pal-no-dsp.conf` it has no volume at all (passthrough, no convert
+  node, and the plugin publishes no `Props` for it): `wpctl status` shows
+  `vol: 0.00` for it, and `wpctl set-volume` and `set-mute` change nothing.
 
 ## Audio format
 
@@ -316,6 +361,9 @@ key has not been checked on hardware.
 * `pactl set-sink-port` returns success even when the card refuses the route,
   because `pipewire-pulse` answers before the card does. Check `Active Port`.
 * `pactl` does not list the compressed offload sink.
+* With `51-pal-no-dsp.conf` the Voice UI node has no volume control (`vol: 0.00`
+  in `wpctl status`), and the volume of the capture nodes only has an effect
+  if the capture graph has a volume calibration; see "Volume and mute".
 * PipeWire 1.4.2 (Debian trixie) does not compile `pw-pal-plugin.c`: it uses
   `spa_audio_info_mp3.channel_mode`, which that version does not have. This is
   not caused by the card code, which compiles against 1.4.2 and 1.6.12.
@@ -389,7 +437,7 @@ PAL device ids: 3 speaker, 4 wired headset, 9 aux digital (DP), 10 HDMI.
 | 16 | Switch during start | switch while a stream is still opening (slow start) | `set_device` is logged only after `pal_stream_start` has returned |
 | 17 | Compressed offload (regression) | play MP3 or AAC to `pal_sink_speaker_compress` as before | log shows `stream type 3`; no PAL stream is opened while the node is idle; route switches use `set_device` |
 | 18 | Voice UI (regression) | use `pw-voiceui` as before | `pal_source_voice_ui` has no `device.id`; it never appears in a route change |
-| 19 | Existing config | use `configs/pw-pal-plugin.conf` without the card | per-node behaviour and PAL call sequence unchanged, except that the volume 1.0 the plugin used to send after every start is gone (test 41) |
+| 19 | Existing config | use `configs/pw-pal-plugin.conf` without the card | per-node behaviour and PAL call sequence unchanged, except that the volume 1.0 the plugin used to send after every start is gone (tests 41 and 49) |
 | 20 | PAL routing check | during 4 to 14 run `PIPEWIRE_DEBUG=3 pipewire` and filter for `pal_stream_open` and `pal_stream_set_device` | the stream type at open never changes; only the device id changes |
 | 21 | No targets file | start with `pw-pal-card.conf` only | all 8 routes published; info line `no pal.targets configured` |
 | 22 | Target entry | add `pw-pal-targets.conf`; `cat /proc/asound/cards`, or put `card.sound-card = "qcs9100-ridesx-snd-card"` in the card module args; `PIPEWIRE_DEBUG=3 pipewire 2>&1 \| grep -E 'pw-pal-target\|skipped\|not created'` | `using the pal.targets entry 'qcs9100_ridesx'`; routes `speaker`, `dp` and `builtin-mic` only, the other five logged as skipped; all five nodes created |
@@ -411,14 +459,24 @@ PAL device ids: 3 speaker, 4 wired headset, 9 aux digital (DP), 10 HDMI.
 | 38 | PAL refuses one node | one playing stream on `pal_sink_db`, PAL fails `pal_stream_set_device` for the headphones device; `wpctl set-route <pal_sink_ll node> <headphones>` | devices 0 and 2 are on `headphones`, device 1 stays on `speaker` and keeps playing; the log shows `device 1 stays on route 'speaker' while device 0 moved to 'headphones'` |
 | 39 | Unavailable route | `pw-cli set-param <card> Route '{ index: <dp>, device: 0, save: true }'` with DP unplugged | `No such device`; no device moves |
 | 40 | Opt out | `card.route-sync = false` in the card module args; `wpctl set-route <pal_sink_db node> <speaker>` with headphones plugged | only device 1 moves |
-| 41 | No hardcoded 1.0 | start a playback on `pal_sink_ll` and read the PAL calls after `pal_stream_start` | the only `pal_stream_set_volume` is the one for the volume WirePlumber wrote to the node (1.000 for a default node); the plugin adds none of its own. A node that nobody has given a volume cannot be shown on the harness: without WirePlumber the adapter nodes get no ports, so nothing can be linked to them. That case is the early return in `pw_pal_apply_volume_locked()` while no volume was stored |
+| 41 | No volume after the start | start a playback on `pal_sink_ll` with WirePlumber running (it writes volume 1.0 and mute off to the node) and read the PAL calls after `pal_stream_start` | no `pal_stream_set_volume` at all: not the hardcoded 1.0 of the old plugin, and not WirePlumber's default 1.0 either (the early return for a unity gain in `pw_pal_apply_volume_locked()`) |
 | 42 | Volume while running | playback of a tone on `pal_sink_ll`; `wpctl set-volume <node> 0.5`, `pactl set-sink-volume pal_sink_ll 30%`, `wpctl set-mute <node> 1`, then `0` | one `pal_stream_set_volume` for that stream each time: 0.125, 0.027, 0.000, 0.027; `wpctl get-volume` and `pactl get-sink-volume` read back 50 % and 30 %; the level of the audio that reaches PAL is unchanged, except for the mute |
 | 43 | Saved for the next stream | stop the playback, `wpctl set-volume <node> 0.6`, start it again | nothing is sent while idle; after the next `pal_stream_start` the volume 0.216 is sent before the first write |
 | 44 | Per node | two playbacks on `pal_sink_ll` and `pal_sink_db`, set the volume of one | only that stream gets a `pal_stream_set_volume` |
 | 45 | Route volume | `pw-cli set-param <card> Route '{ index: 0, device: 0, save: true, props: { mute: false, channelVolumes: [0.5, 0.5] } }'`, then the same with `save: false` and 0.9 | the first is sent to PAL (0.5) and read back by `wpctl get-volume`; the second changes nothing |
 | 46 | Limits | `pactl set-sink-volume pal_sink_ll 150%`, then `100% 40%` | PAL gets 1.0 both times; `pactl get-sink-volume` reads 150 % and then 100 % / 40 % |
 | 47 | PAL refuses | the stub fails `pal_stream_set_volume`; set a volume, then a Route with `save: true` and a volume | the log shows `PAL refused the volume`; the Route change succeeds, `wpctl get-volume` shows the new value |
-| 48 | Capture | `wpctl set-volume <pal_source_mic_db node> 0.5` | no PAL call; the node reads back 0.50 |
+| 48 | Capture (changed) | `wpctl set-volume <pal_source_mic_db node> 0.5` while recording | one `pal_stream_set_volume` for the capture stream (0.125); the node reads back 0.50. Before the volume of all sources was handled by PAL this made no PAL call |
+| 49 | Back to 1.0 while running | playback on `pal_sink_ll`, `wpctl set-volume <node> 0.5`, then `1.0` | both are sent (0.125, then 1.000): the stream was lower, so a set to 1.0 is not skipped |
+| 50 | Back to 1.0 while idle | set 0.5 while running, stop, `wpctl set-volume <node> 1.0`, start again | nothing is sent at the start: PAL's own 1.0 is the right volume |
+| 51 | Mute while idle | stop the playback, `wpctl set-mute <node> 1`, start again; then unmute while idle and start again | the first start sends 0.000 right after `pal_stream_start`; after the unmute the next start sends nothing |
+| 52 | No-dsp, `wpctl` | `51-pal-no-dsp.conf` installed; `wpctl status`; then the sequences of tests 41, 42, 43, 50 and 51 on `pal_sink_ll` | the three sinks read `vol: 1.00` (0.00 before the plugin published its `Props`); the PAL calls are the ones of dsp mode: nothing at the start, 0.125 then 1.000 while running, 0.125 after the next start when saved while idle, 0.000 for a mute saved while idle |
+| 53 | No-dsp, `pactl` and `pw-cli` | running playback on `pal_sink_ll`; `pactl set-sink-volume pal_sink_ll 40%`, then `pw-cli set-param <node> Props '{ volume: 0.5 }'`, then `pw-cli set-param <node> Props '{ channelVolumes: [ 0.2, 0.8 ] }'` | PAL gets 0.064, 0.032 (0.5 times the 0.064 still saved) and 0.400 (0.5 times 0.8); six `wpctl set-volume` in a row end at the last value (PAL 0.032, `wpctl get-volume` 0.40) |
+| 54 | No-dsp, Voice UI | `wpctl get-volume`, `wpctl set-volume <pal_source_voice_ui node> 0.5`, `wpctl set-mute <node> 1` | the node has no `Props`; it reads 0.00 before and after, and no PAL call is made (the capture nodes are test 58) |
+| 55 | Four channels | no-dsp, a 4-channel s16 playback on `pal_sink_ll`; `wpctl set-volume <node> 0.5` | `pal_stream_open` with `ch=4`; one `pal_stream_set_volume` with n=4 and 0.125 on each channel; the node's `channelVolumes` read back as two entries of 0.125 |
+| 56 | First write, dsp mode | dsp mode, running playback; the first write is `pw-cli set-param <node> Props '{ channelVolumes: [ 0.5, 0.5 ] }'`, then 0.4, then `wpctl set-volume <node> 0.7` | after each write both `Props` objects (the convert node's and the plugin's) hold the new value; `wpctl get-volume` reads 0.70 at the end |
+| 57 | Churn and stop | eight rounds of two playbacks (`pal_sink_ll`, `pal_sink_db`) started, written with `wpctl set-volume` and `set-mute`, killed; then PipeWire stopped | the same PipeWire process afterwards, every `pal_stream_open` has its `pal_stream_close`, PipeWire exits and PAL deinit reaches refs=0, no core file |
+| 58 | Capture nodes | `51-pal-no-dsp.conf` and again dsp mode; for `pal_source_mic_db` and `pal_source_mic_raw`: `wpctl get-volume`; idle `wpctl set-volume <node> 0.5`, record, then while recording `1.0`, `0.5`, `set-mute 1`, `set-mute 0`; stop, mute while idle, record; unmute, `1.0`, record (script `pw-ref/testrun/vol4.sh`) | the nodes read 1.00 (0.00 before) in both modes; no PAL call while idle; right after `pal_stream_start` 0.125 (the saved one); then 1.000, 0.125, 0.000 and 0.125 while running; 0.000 right after the start when muted while idle; nothing at the start for 1.0 and unmuted. mic_db has n=2 (stereo), mic_raw n=1 in dsp mode |
 | 110 | A device with the jack's name that is not a jack | an input device `Headset Jack Decoy` without `EV_SW`, listed before the real `Headset Jack` (`jack-open.sh decoy`, regress step `jack-decoy`); headset plugged | the real jack is watched: `headphones` and `speaker+headphones` become available. Control `jack-open.sh decoy-ctl`: the same decoy that reports `EV_SW` is taken first and the real jack is never watched, `headphones` stay unavailable |
 | 111 | The input device of a jack goes away | DP0 plugged, then the last writer of its (read-only) FIFO closes, so poll reports POLLHUP (`jack-open.sh hup`, regress step `jack-hup`) | `jack 'DP0 Jack': error or hang-up`, `switches 0x2 -> 0x0`, `route 'dp': availability 2 -> 1`, devices 0 and 1 move to `speaker`, PAL gets `DEVICE_CONNECTION id=9 connected=0` |
 | 112 | A `pal.connection` route without a jack | the `dp` route without `jack` (`jack-open.sh noconn`, regress step `jack-noconn`) | `dp` is available at once, PAL gets `DEVICE_CONNECTION id=9 connected=1` when the card starts and `connected=0` when PipeWire stops |
@@ -433,7 +491,7 @@ Tests 1 to 16 and 19 were run against PipeWire 1.6.12, WirePlumber 0.5.21 and
 Test 19 compared the stub's PAL call log with the unmodified HEAD plugin: the
 same calls, in a different order only where independent streams were torn down.
 Those runs used no real PAL, real jacks, or DP and HDMI hardware.
-Tests 33 to 48 were run the same way, with a stub that logs `pal_stream_set_volume` (and the level of what `pal_stream_write` receives, so that a double volume would show).
+Tests 33 to 58 were run the same way, with a stub that logs `pal_stream_set_volume` (and the level of what `pal_stream_write` receives, so that a double volume would show). Tests 52 to 55 and 57 ran with `51-pal-no-dsp.conf` installed, 56 and the earlier ones without it, test 58 both ways. The no-dsp tests were run on WirePlumber 0.5.21. On the Yocto target (WirePlumber 0.5.19, PAL 2.2.1) the sink part of the volume change was run with the r4 package (a volume set while running, saved while idle and applied at the next start, mute, and `pactl`): the PAL volume lines were as expected and PAL refused nothing. The source volume (test 58) has only been run against the stub; it has not been tried on hardware, so it is not known whether the capture graphs of the target honour PAL's volume.
 Tests 21 to 32 were run the same way. The sound card name came from the
 `card.sound-card` argument in every daemon test, because the development
 machine has no `/proc/asound/cards` (the second half of test 27 ran in that
