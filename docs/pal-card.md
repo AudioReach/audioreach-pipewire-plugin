@@ -1,0 +1,463 @@
+# PAL card: logical sinks and sources with selectable ports
+
+The PAL card is an opt-in way to expose the PAL audio endpoints. It replaces
+one node per endpoint (`pal_sink_headset_ll`, `pal_sink_speaker_ll`, ...) with
+logical nodes that have ports, the model PulseAudio's `module-pal-card`
+presents. The per-node configuration in `configs/pw-pal-plugin.conf` still
+works unchanged.
+
+## Model
+
+```
+ card "pal_card"  (SPA device, device.api = pal)
+ |
+ |-- routes (EnumRoute): speaker, headphones, speaker+headphones, dp, hdmi, dp1,
+ |                       builtin-mic, headset-mic
+ |
+ |-- logical device 0  pal_sink_ll               Audio/Sink    PAL stream type LOW_LATENCY
+ |-- logical device 1  pal_sink_db               Audio/Sink    PAL stream type DEEP_BUFFER
+ |-- logical device 2  pal_sink_speaker_compress Audio/Sink    PAL stream type COMPRESSED
+ |-- logical device 3  pal_source_mic_db         Audio/Source  PAL stream type DEEP_BUFFER
+ `-- logical device 4  pal_source_mic_raw        Audio/Source  PAL stream type RAW
+
+ pal_source_voice_ui (Voice UI / SVA) is deliberately not part of the card.
+```
+
+Two things are kept apart on purpose:
+
+* The PAL **stream type** belongs to the node. It is chosen when the stream is
+  opened (`media.role`, `compress.offload`, capture "raw") and never changes.
+* The PAL **device id** belongs to the route (`pal.device = OUT_WIRED_HEADSET`,
+  ...). Changing the route calls `pal_stream_set_device()` on the stream that
+  is already open. The stream is not closed or recreated.
+
+Every logical device has its own active route, like one port per PulseAudio
+sink, and the card publishes it as a `Route` for that device. The devices move
+together: a route that is chosen for one node is applied to every other node
+of the same direction that the route can serve (see "One route for all nodes"
+below).
+
+The card only uses standard PipeWire interfaces: a device with `EnumProfile`,
+`Profile`, `EnumRoute` and `Route` params, and nodes carrying `device.id` and
+`card.profile.device`. Because of that, WirePlumber, `pipewire-pulse`,
+`wpctl`, `pactl`, `pw-cli` and desktop mixers work without any PAL-specific
+client code.
+
+## Enabling it
+
+1. Use `configs/pw-pal-card.conf` instead of the endpoint nodes in
+   `pw-pal-plugin.conf`. Do not install both. Both would create PAL nodes for
+   the same endpoints.
+2. The card module is first in the file. The nodes find the card by
+   `card.name` when they load, so keep that order.
+   A file of the same name in `~/.config/pipewire/pipewire.conf.d/` does not
+   replace the installed one under `/usr/share/pipewire/pipewire.conf.d/`
+   (PipeWire 1.6.9). PipeWire loads both and joins their `context.modules`,
+   the card is created twice, and PipeWire refuses to start
+   (`card 'pal_card' exists already`). To use a changed copy, point
+   `PIPEWIRE_CONFIG_DIR` at a directory that holds all the files, or edit the
+   installed one.
+3. Optional but recommended: the WirePlumber hook in `configs/wireplumber/`
+   (see "Policy" below).
+4. Optional: `configs/pw-pal-targets.conf`, to publish only the routes the
+   target supports (see "Supported devices per target" below).
+
+## Who does what
+
+| Concern | Owner |
+|---|---|
+| Detect jack, headset mic and DP/HDMI plug and unplug | the card (evdev `EV_SW`, same switches as the per-node `jack-name` code) |
+| Publish availability | the card, as `available` on each route |
+| Choose the route when something plugs in | WirePlumber (`device/find-best-routes`) |
+| Keep a route the user chose | WirePlumber, with `configs/wireplumber/pal-keep-route.lua` |
+| Carry out a route change | the card: resolve PAL devices, `pal_stream_set_device()`, update state, notify |
+| Leave a route that disappeared | the card, immediately, to the best remaining route |
+| Tell PAL a DP/HDMI endpoint came or went | the card (`pal.connection = true`) |
+
+The card is the only watcher of a jack that it has a route for. Do not also
+give that jack to a node with `jack-name`, or the jack is handled twice.
+Nodes without a card keep their own jack handling.
+
+A board can have the connector and no input device that reports it. When no
+input device matches the `jack` name of a route, the card cannot see the plug,
+and a route that waited for it would stay unavailable for ever. So a route
+without `pal.connection` is then taken as always available, and the log says
+so. A route with `pal.connection = true` (DP, HDMI) stays unavailable, because
+PAL has to be told when the display is connected and without the plug event
+that cannot be done. `jack = "..."` names a part of the evdev device name, so
+check `/sys/class/input/input*/name` on the board for the real name.
+
+An input device only counts as the jack when its name contains the `jack` text
+and it reports switch events (`EV_SW`): a keyboard, a button device or an HDMI
+CEC device that happens to carry the same words in its name is skipped, so it
+cannot hide the real jack that comes later in the directory. A jack whose
+input device disappears (the kernel reports an error or hang-up on it) is
+taken as unplugged: nothing reports its state any more, so its routes become
+unavailable, the nodes move to the best remaining route and PAL is told that a
+`pal.connection` endpoint is gone.
+
+A route without a `jack` is always there and nothing will ever report it
+later, so for such a route with `pal.connection = true` PAL is told that it is
+connected when the card starts. It is told that it is disconnected when the
+card goes, or when the card fails to start after that.
+
+The priorities in `pw-pal-card.conf` put the speaker first, then the wired
+headset, then DP and HDMI (and the built-in microphone before the headset
+microphone). They decide the route at start-up and the route WirePlumber
+falls back to, so a board with a speaker starts on it, also when no jack can
+be read. They do not decide what happens when something is plugged in:
+stock `device/find-best-routes` moves an output to an output route that has
+just become available, whatever its priority. Plugging the headset or a
+display therefore still moves playback to it, and unplugging it returns to
+the speaker. Microphones have no such rule: only the priority counts, so a
+plugged headset microphone is not selected until a user selects it or its
+priority is raised above `builtin-mic`.
+
+### Why a WirePlumber hook
+
+Stock WirePlumber (`device/select-routes`) answers a change in the availability
+of any route by picking the best route for every device of the card, and it
+ignores the active routes. On the PAL card that moves a sink you had put on
+"speaker" when you plug the headset microphone. `pal-keep-route.lua` runs after
+`device/find-best-routes` and puts the current route back for each device where
+the current route is still available and none of the routes that can serve that
+device changed availability. Newly plugged outputs are still selected, and a
+device whose route went away still gets the best remaining one. The hook only
+touches cards with `device.api = pal`.
+
+Install the script as `scripts/device/pal-keep-route.lua` in the WirePlumber
+data directory and `50-pal-keep-route.conf` in
+`/etc/wireplumber/wireplumber.conf.d/`. The hook was run on WirePlumber 0.5.21.
+The scripts it hooks into (`select-routes.lua`, `find-best-routes.lua`,
+`apply-routes.lua`) were compared with 0.5.8 and 0.5.14 and have the same hook
+names and data. It was not run on those two versions.
+
+## Changing a route
+
+Manual selection and automatic selection use the same path: a `Route` param on
+the card. For each logical device the card
+
+1. resolves the route to PAL device ids,
+2. refuses the request if the route is not available (`-ENODEV`), leaving
+   everything unchanged,
+3. calls `pal_stream_set_device()` on the open stream, or records the devices
+   for the next open if there is no stream,
+4. on failure keeps the previous route and returns the error,
+5. only then updates the active route and emits the new `Route` and `info` to
+   clients (that is how `pactl` and WirePlumber learn about it).
+
+If the route that disappears is the active one, the card first moves to the
+best remaining available route (not saved as a user choice), then tells PAL
+the endpoint is gone (for routes with `pal.connection`). When a new endpoint
+appears the card announces it to PAL before WirePlumber's choice arrives.
+
+### One route for all nodes
+
+When a client changes the route of one node, the card applies the same route to
+every other node of the same direction that the route can serve. Putting
+`pal_sink_db` on `headphones` puts `pal_sink_ll` and the offload sink on
+`headphones`, and putting `pal_source_mic_db` on `headset-mic` puts
+`pal_source_mic_raw` on it. Sinks and sources are separate: a sink change never
+moves a source.
+
+* A node that the route cannot serve stays where it is. `dp`, `hdmi` and
+  `speaker+headphones` list only devices 0 and 1, so the compressed offload
+  sink (device 2) stays on its route when the others move to `dp`.
+* Every node is switched on its own, with the same steps as above. If PAL
+  refuses one of them, that node stays on its previous route, the card logs
+  `device N stays on route ... while device M moved to ...`, and the others
+  still move. The request that was sent is answered by the result for the node
+  it named.
+* Volume and mute are not copied, they belong to the node that was addressed
+  (see Volume and mute).
+* The followers are moved when the request moves the node it names, or when it
+  carries `save = true` (`pactl`, desktop mixers). A request that leaves its
+  node where it is and does not ask to save is not repeated on the others.
+  WirePlumber sends exactly such requests: after a jack event it names a route
+  for every node, and the compress sink, which cannot use `dp`, is already on
+  `speaker`. Treating that as a user choice would pull the other sinks back to
+  `speaker`. `wpctl set-route` sends no `save`, so to line all nodes up with
+  it, name a node that is on a different route; `pactl set-sink-port` does it
+  from any node.
+* `card.route-sync = false` in the module arguments switches this off; each
+  node then keeps its own route.
+
+Automatic selection is not changed: after a jack event WirePlumber still names
+a route for each node, and when a route disappears the card moves the nodes
+that were on it to the best remaining route, each on its own.
+
+### Threads and locking
+
+* Each node has a `stream_lock` that serialises open, close, `set_device` and
+  volume. It is not held across `pal_stream_start()`.
+* A route change that arrives while the stream is still starting (the start
+  runs in a detached thread) is recorded and applied as soon as the start has
+  finished.
+* `pal_stream_set_device()` can briefly block `pal_stream_write()` in PAL's
+  own stream mutex. A playback buffer may take longer once, at the moment of a
+  switch.
+* A jack event that arrives during a switch is handled in order on the main
+  loop. Several quick events are coalesced by WirePlumber and the card ends in
+  the state of the last one (tested with 20 plug/unplug pairs).
+
+## Volume and mute
+
+Every playback node keeps its own volume, mute and channel volumes for as long
+as the node lives, and PAL applies them to that node's stream:
+
+* **Saved.** A volume set while no stream is open (an idle sink) is kept. A
+  node that has never been given a volume sends nothing to PAL, which keeps
+  its own default; the plugin no longer sets 1.0 when a stream starts.
+* **Applied when the stream starts.** Right after `pal_stream_start()` returns,
+  and before the node is declared ready, the saved value is sent with
+  `pal_stream_set_volume()`. A volume that arrives while the stream is still
+  starting is picked up there too.
+* **Applied while it runs.** A volume set while a stream is open is sent to
+  that node's stream at once, under the node's `stream_lock`. Other nodes are
+  not touched; nothing is copied between nodes.
+
+The volume is set from either place, both ending in the same code:
+
+* a write on the node's `Props` (`wpctl set-volume`, `wpctl set-mute`,
+  `pw-cli`, and `pactl` when the sink has no card);
+* the card's `Route` with `save = true`, which is how `pipewire-pulse` writes
+  the volume of a device that belongs to a card. The card hands the volume to
+  the node, which also passes it on to its `Props` so that the node reads back
+  what was set. The default volume WirePlumber writes when it applies a route
+  has `save = false` and is ignored, so plugging headphones does not change the
+  volume of a running stream.
+
+What PAL gets, and what stays with PipeWire:
+
+* PAL gets one gain between 0.0 and 1.0 for the stream: the loudest channel
+  volume times the master volume, 0.0 when muted. These are the linear
+  amplitudes of `Props`, so `wpctl set-volume 0.5` (which is a cubic 0.125)
+  sends 0.125, the same loudness curve the software volume had. The
+  PulseAudio plugin sends the volume as the mixer shows it (0.5 for 50 %)
+  instead; if that curve is wanted here, the cube root of the gain is the one
+  place to change, in `pw_pal_node_gain()`.
+* PAL cannot amplify: 150 % in `pactl` is sent as 1.0 and is still read back
+  as 150 %. A balance (different left and right volumes) is read back but PAL
+  gets the louder value, as with the PulseAudio plugin.
+* The adapter of a playback node is told to apply at most unity
+  (`channelmix.min-volume` and `channelmix.max-volume` set to 1.0 in the stream
+  properties, unless the node configuration sets them), so the volume is
+  not applied twice: without this a node at 50 % would play at 25 %. The adapter
+  goes on storing and reporting the volume, so clients read back what they set.
+  Mute is applied by both, which does no harm.
+* PAL refusing a volume is logged (`PAL refused the volume ...`) and the volume
+  stays saved. It does not fail a route change.
+* Capture nodes and the Voice UI node have no PAL volume and keep PipeWire's
+  software volume as before.
+
+## Audio format
+
+The sample rate, channel count and bit width PAL is opened with follow the
+client when the opt-in configuration for that is installed. This is separate
+from routing and works with or without the card. See `pal-audio-format.md`.
+
+## Supported devices per target
+
+`pw-pal-card.conf` lists every route a board might have, and a given target has
+only some of the PAL devices. `configs/pw-pal-targets.conf` says which, per
+target, so the card publishes only the routes the target supports. It is
+a PipeWire configuration fragment (install it next to `pw-pal-card.conf`):
+
+```
+pal.targets = [
+    {   target = [ "qcs9100_ridesx" ]
+        devices = [ OUT_SPEAKER OUT_AUX_DIGITAL IN_SPEAKER_MIC ]
+    }
+]
+```
+
+The target is chosen the way PAL chooses its own per-target files. The card
+reads the name of the ALSA sound card (the text after the driver name in
+`/proc/asound/cards`, first card that is not a USB card, as PAL does) and turns
+it into the same key: `qcs9100-ridesx-snd-card` gives `qcs9100_ridesx`, the
+suffix of PAL's `resourcemanager_qcs9100_ridesx.xml`. The entry is the first
+that names, in this order, the key, the key without its last part (the
+variant), and `default`.
+
+A route is published only if every device in its `pal.device` is listed, so
+`speaker+headphones` needs both `OUT_SPEAKER` and `OUT_WIRED_HEADSET`. A route
+that is not published has no port, no jack watch and no PAL calls. A node whose
+logical device is left without any route is not created (the log says so), and
+PipeWire starts normally. A node on a device that no route lists at all is still
+a configuration error, with or without a target entry. If no route is left the
+card is still created, empty, and no node is.
+
+| Situation | Result |
+|---|---|
+| no `pal.targets` anywhere | every route is published (info line) |
+| sound card name unreadable or no entry for it, and no `default` | every route is published, with a warning naming the keys that were tried |
+| entry found | only its routes are published |
+| entry for the key exists but is malformed | the module fails and PipeWire does not start, like a malformed `card.routes` |
+| a device name the card has no routes for | ignored, so a list copied from PAL's XML works as it is |
+| a misspelt device name | ignored too; the route it should have enabled is logged as skipped, naming the device |
+
+`pal.targets` may appear in several configuration files. They are searched in
+the order PipeWire reads them, and for a key present in two files the first
+one wins. Keys are case sensitive, like PAL's file names. The `card.sound-card`
+argument of the card module replaces the name read from ALSA, to try another
+target on a board or when the kernel's name differs from the one PAL expects.
+
+The lists shipped in `configs/pw-pal-targets.conf` were generated from the
+`in-device` and `out-device` ids in PAL's `configs/qcom/IoT/*/resourcemanager_*.xml`,
+reduced to the devices the card can route. They say what PAL can open on a
+target, not what is wired on a given board. Their keys are PAL's file names,
+and whether a board's kernel reports a sound card name that produces the same
+key has not been checked on hardware.
+
+## Known limits
+
+* `wpctl get-route` is not in every WirePlumber 0.5.x release. `wpctl
+  set-route`, `pw-cli` and `pw-dump` work in all of them.
+* `pactl set-sink-port` returns success even when the card refuses the route,
+  because `pipewire-pulse` answers before the card does. Check `Active Port`.
+* `pactl` does not list the compressed offload sink.
+* PipeWire 1.4.2 (Debian trixie) does not compile `pw-pal-plugin.c`: it uses
+  `spa_audio_info_mp3.channel_mode`, which that version does not have. This is
+  not caused by the card code, which compiles against 1.4.2 and 1.6.12.
+* The sound card name is read from `/proc/asound/cards` once, when the card
+  module loads. PAL has to have found the card by then (it waits for it in
+  `pal_init`), so the file exists on a real board.
+* A `pal.targets` file is read when PipeWire starts. Changing it needs a
+  restart of PipeWire.
+* `configs/90-device-detection.lua` expects a `jack.connected` property that
+  nothing in this repository publishes. It is not used by the card.
+
+## Validation
+
+Replace `<card>` with the card's global id and `<node>` with a node id. Both
+are shown by `wpctl status` or the first command.
+
+### Debug output
+
+```
+PIPEWIRE_DEBUG=3            # info level: everything listed below appears
+WIREPLUMBER_DEBUG=2,s-device:4   # WirePlumber's route decisions and "keeping route"
+journalctl --user -f -u pipewire -u wireplumber -u pipewire-pulse
+```
+
+Lines to look for (the system-wide service names differ on Yocto):
+
+| Line | Meaning |
+|---|---|
+| `card 'pal_card' registered with N routes (device id <card>)` | card created |
+| `node 'X' on card 'pal_card' device D, PAL device P` | node bound to logical device D |
+| `jack 'Headset Jack': switches A -> B` | jack event (bitmask 1 = headphone, 2 = lineout, 4 = microphone) |
+| `route 'R': availability A -> B` | availability change (1 = no, 2 = yes) |
+| `device D: route 'A' -> 'B'` | route actually changed |
+| `route 'R' is not available` | request refused |
+| `jack 'J' not found: no plug detection for it` | no input device has that name (warning) |
+| `route 'R' is always available: jack 'J' is not found` | the route is used without plug detection |
+| `route 'R' stays unavailable: PAL needs its connection event` | a `pal.connection` route whose jack is missing |
+| `route 'R': PAL device D connected` / `disconnected` | the card told PAL about a `pal.connection` endpoint (a plug event, or the start or the end of the card for a route without a jack) |
+| `jack 'J': error or hang-up on the input device` | the input device of the jack went away; the jack is taken as unplugged (`switches A -> 0`) and its routes become unavailable |
+| `X: pal_stream_open: stream type T, N device(s), first PAL device id P, R Hz, C channel(s), B bit (PAL format 0x..)` | **PAL stream type, device and format at open** (the format part is described in `pal-audio-format.md`) |
+| `X: pal_stream_set_device: N device(s), first id A -> B` | **PAL device change on a running stream** |
+| `pal_stream_set_device failed: E, staying on device A` | PAL refused; route unchanged |
+| `keeping route 'R' on device ID D` (WirePlumber) | keep-route hook acted |
+| `sound card 'S': using the pal.targets entry 'K' with N supported PAL device(s)` | target entry chosen |
+| `route 'R' skipped: PAL device D is not supported on sound card 'S' (pal.targets entry 'K')` | route not published |
+| `pal.targets has no entry for sound card 'S' (tried ...): every route of the card is accepted` | nothing matched, no filtering |
+| `node 'X' is not created: card 'C' has no route for device D on this target` | node left out |
+
+PAL stream types: 1 low latency, 2 deep buffer, 3 compressed, 9 raw, 17 voice UI.
+PAL device ids: 3 speaker, 4 wired headset, 9 aux digital (DP), 10 HDMI.
+
+### Test cases
+
+| # | Case | Commands | Expected |
+|---|---|---|---|
+| 1 | Card discovery | `pw-cli ls Device`<br>`pw-dump \| jq '.[] \| select(.info.props["device.api"]=="pal") \| {id, name: .info.props["device.name"]}'`<br>`wpctl status` | one `device.api = pal` device; nodes have `device.id = <card>` and `card.profile.device` 0 to 4 |
+| 2 | Sinks and sources | `pactl list short sinks`<br>`pactl list short sources` | `pal_sink_ll`, `pal_sink_db`, `pal_source_mic_db`, `pal_source_mic_raw`, `pal_source_voice_ui` (the offload sink is not shown by pactl) |
+| 3 | Routes | `pw-dump <card> \| jq '.[0].info.params.EnumRoute[] \| {index,name,direction,available,devices}'`<br>`pw-dump <card> \| jq '.[0].info.params.Route[] \| {device,index,name}'`<br>`pactl list sinks \| grep -E 'Active Port\|available'`<br>`wpctl get-route <node>` | all routes listed with their availability; one active route per logical device; ports visible in pactl |
+| 4 | Manual switch, pactl | `pactl set-sink-port pal_sink_ll headphones`<br>`pactl set-source-port pal_source_mic_db headset-mic` | with the endpoint plugged: `Active Port` changes, log shows `pal_stream_set_device ... A -> B` |
+| 5 | Manual switch, wpctl / pw-cli | `wpctl set-route <node> <index>`<br>`pw-cli set-param <card> Route '{ index: <i>, device: <d>, save: true }'` | same as 4; `<index>` from EnumRoute, `<d>` is the logical device |
+| 6 | Unavailable route | set a route whose jack is not plugged | `pw-cli` reports `No such device`; `pactl` reports success but `Active Port` and the log show the route was refused; no PAL call |
+| 7 | Hotplug, headphones | plug the headset jack, then unplug | route `headphones` becomes available and is selected for the playback sinks; on unplug they return to `speaker`. A playing stream keeps the same PAL stream (no `pal_stream_close` / `pal_stream_open` lines) |
+| 8 | Hotplug, headset mic | plug a headset with a mic while recording | `headset-mic` becomes available but stays unselected (`builtin-mic` has the higher priority) and recording continues; select `headset-mic` by hand, then unplug: the sources return to `builtin-mic` |
+| 9 | Hotplug, DP / HDMI | connect and disconnect the display | log shows the PAL `DEVICE_CONNECTION` notification, then `set_device` to 9 or 10; on disconnect the card falls back first, then tells PAL |
+| 10 | Fallback | select headphones, unplug them while playing | the streams move to `speaker`; the card moves every node that was on `headphones` |
+| 11 | Keep user choice | with headphones plugged, put a sink on `speaker` (all sinks follow, test 33), then plug and unplug the headset mic | the sinks stay on `speaker`, no `set_device` for them (needs the WirePlumber hook) |
+| 12 | Switch during playback | `pw-cat -p --raw --rate 48000 --channels 2 --format s16 --target pal_sink_ll /dev/zero &`, then test 4 | audio continues; same stream handle; stream type in the open line is unchanged |
+| 13 | Switch during recording | `pw-cat -r --raw --rate 48000 --channels 2 --format s16 --target pal_source_mic_db /dev/null &`, then test 4 | same as 12 |
+| 14 | Concurrency | run two playbacks and two recordings, then plug and unplug the headset | each stream gets its own `set_device`; stream types are unchanged (1, 2, 2, 9) |
+| 15 | PAL failure | make `pal_stream_set_device` fail for one device | log shows `staying on device A`; the card's `Route` still shows the previous route; the stream keeps playing |
+| 16 | Switch during start | switch while a stream is still opening (slow start) | `set_device` is logged only after `pal_stream_start` has returned |
+| 17 | Compressed offload (regression) | play MP3 or AAC to `pal_sink_speaker_compress` as before | log shows `stream type 3`; no PAL stream is opened while the node is idle; route switches use `set_device` |
+| 18 | Voice UI (regression) | use `pw-voiceui` as before | `pal_source_voice_ui` has no `device.id`; it never appears in a route change |
+| 19 | Existing config | use `configs/pw-pal-plugin.conf` without the card | per-node behaviour and PAL call sequence unchanged, except that the volume 1.0 the plugin used to send after every start is gone (test 41) |
+| 20 | PAL routing check | during 4 to 14 run `PIPEWIRE_DEBUG=3 pipewire` and filter for `pal_stream_open` and `pal_stream_set_device` | the stream type at open never changes; only the device id changes |
+| 21 | No targets file | start with `pw-pal-card.conf` only | all 8 routes published; info line `no pal.targets configured` |
+| 22 | Target entry | add `pw-pal-targets.conf`; `cat /proc/asound/cards`, or put `card.sound-card = "qcs9100-ridesx-snd-card"` in the card module args; `PIPEWIRE_DEBUG=3 pipewire 2>&1 \| grep -E 'pw-pal-target\|skipped\|not created'` | `using the pal.targets entry 'qcs9100_ridesx'`; routes `speaker`, `dp` and `builtin-mic` only, the other five logged as skipped; all five nodes created |
+| 23 | Jack of a dropped route | on that target plug the headset jack, then DP | the headset jack is not opened and nothing changes; DP makes `dp` available and the playback sinks move to it, with `DEVICE_CONNECTION` sent to PAL |
+| 24 | Node without a route | an entry with only `OUT_SPEAKER` | `pal_source_mic_db` and `pal_source_mic_raw` are not created, logged as such; PipeWire starts and the sinks play |
+| 25 | No supported route | an entry with only devices the card has no route for | `supports none of the routes`; the card exists with no routes, no PAL node is created, PipeWire and WirePlumber run |
+| 26 | Lookup order | sound card `foo-bar-baz-snd-card` with entries `foo_bar`; sound card `unknown-board-snd-card` with only `default` | the first uses `foo_bar` (key without variant), the second uses `default` |
+| 27 | No match | sound card `unknown-board-snd-card` and the shipped file; then no `/proc/asound/cards` at all | warning with the keys tried, or `the sound card name is unknown`; all routes published |
+| 28 | Two files | an entry only in the second file; the same key in both | the second file's entry is found; for the same key the first file wins |
+| 29 | Malformed entry | `{ target = "x" }` without `devices` for the sound card in use | error `needs a devices array`, then `could not load mandatory module "libpipewire-module-pal"`; PipeWire does not start |
+| 30 | Misspelt device | `OUT_SPEKER` in a list | the `speaker` route is logged as skipped for `OUT_SPEAKER` |
+| 31 | Jack not found | the `jack` of `headphones` and `headset-mic` names an input device that does not exist | warning `jack ... not found`, both routes logged as always available, `speaker` (the highest priority) is the active route of the playback sinks and `builtin-mic` of the sources, and the default sink and source are set |
+| 32 | Jack not found, `pal.connection` | the `jack` of `dp` names an input device that does not exist | `route 'dp' stays unavailable`; no `DEVICE_CONNECTION` call to PAL; the other routes are unaffected |
+| 33 | One route for all sinks | two playbacks on `pal_sink_ll` and `pal_sink_db`, headphones plugged; `wpctl set-route <pal_sink_db node> <speaker>` | the `Route` of devices 0, 1 and 2 is `speaker`; `set_device` is logged once for each running stream; no further route change follows (WirePlumber's reply is a no-op) |
+| 34 | A node the route cannot serve | DP plugged (WirePlumber puts devices 0 and 1 on `dp`); `wpctl set-route <dev 0 node> <speaker>`, then `<dev 0 node> <dp>` again | the first moves devices 0, 1 and 2 to `speaker`; the second moves 0 and 1 to `dp`, device 2 (offload) stays on `speaker` |
+| 35 | Sources | headset mic plugged; `wpctl set-route <pal_source_mic_db node> <headset-mic>` | devices 3 and 4 are on `headset-mic`, the sinks are untouched |
+| 36 | Automatic selection is not undone | plug DP while the offload sink is on `speaker`; `pw-cli set-param <card> Route '{ index: <speaker>, device: 2, save: false }'` | after the plug devices 0 and 1 are on `dp` and stay there; the request for device 2 moves nothing. The same request with `save: true` moves all three to `speaker` |
+| 37 | `pactl` | `pactl set-sink-port pal_sink_speaker_compress speaker`, then `pactl set-sink-port pal_sink_ll headphones` | all sinks that the route serves follow, whichever sink was named |
+| 38 | PAL refuses one node | one playing stream on `pal_sink_db`, PAL fails `pal_stream_set_device` for the headphones device; `wpctl set-route <pal_sink_ll node> <headphones>` | devices 0 and 2 are on `headphones`, device 1 stays on `speaker` and keeps playing; the log shows `device 1 stays on route 'speaker' while device 0 moved to 'headphones'` |
+| 39 | Unavailable route | `pw-cli set-param <card> Route '{ index: <dp>, device: 0, save: true }'` with DP unplugged | `No such device`; no device moves |
+| 40 | Opt out | `card.route-sync = false` in the card module args; `wpctl set-route <pal_sink_db node> <speaker>` with headphones plugged | only device 1 moves |
+| 41 | No hardcoded 1.0 | start a playback on `pal_sink_ll` and read the PAL calls after `pal_stream_start` | the only `pal_stream_set_volume` is the one for the volume WirePlumber wrote to the node (1.000 for a default node); the plugin adds none of its own. A node that nobody has given a volume cannot be shown on the harness: without WirePlumber the adapter nodes get no ports, so nothing can be linked to them. That case is the early return in `pw_pal_apply_volume_locked()` while no volume was stored |
+| 42 | Volume while running | playback of a tone on `pal_sink_ll`; `wpctl set-volume <node> 0.5`, `pactl set-sink-volume pal_sink_ll 30%`, `wpctl set-mute <node> 1`, then `0` | one `pal_stream_set_volume` for that stream each time: 0.125, 0.027, 0.000, 0.027; `wpctl get-volume` and `pactl get-sink-volume` read back 50 % and 30 %; the level of the audio that reaches PAL is unchanged, except for the mute |
+| 43 | Saved for the next stream | stop the playback, `wpctl set-volume <node> 0.6`, start it again | nothing is sent while idle; after the next `pal_stream_start` the volume 0.216 is sent before the first write |
+| 44 | Per node | two playbacks on `pal_sink_ll` and `pal_sink_db`, set the volume of one | only that stream gets a `pal_stream_set_volume` |
+| 45 | Route volume | `pw-cli set-param <card> Route '{ index: 0, device: 0, save: true, props: { mute: false, channelVolumes: [0.5, 0.5] } }'`, then the same with `save: false` and 0.9 | the first is sent to PAL (0.5) and read back by `wpctl get-volume`; the second changes nothing |
+| 46 | Limits | `pactl set-sink-volume pal_sink_ll 150%`, then `100% 40%` | PAL gets 1.0 both times; `pactl get-sink-volume` reads 150 % and then 100 % / 40 % |
+| 47 | PAL refuses | the stub fails `pal_stream_set_volume`; set a volume, then a Route with `save: true` and a volume | the log shows `PAL refused the volume`; the Route change succeeds, `wpctl get-volume` shows the new value |
+| 48 | Capture | `wpctl set-volume <pal_source_mic_db node> 0.5` | no PAL call; the node reads back 0.50 |
+| 110 | A device with the jack's name that is not a jack | an input device `Headset Jack Decoy` without `EV_SW`, listed before the real `Headset Jack` (`jack-open.sh decoy`, regress step `jack-decoy`); headset plugged | the real jack is watched: `headphones` and `speaker+headphones` become available. Control `jack-open.sh decoy-ctl`: the same decoy that reports `EV_SW` is taken first and the real jack is never watched, `headphones` stay unavailable |
+| 111 | The input device of a jack goes away | DP0 plugged, then the last writer of its (read-only) FIFO closes, so poll reports POLLHUP (`jack-open.sh hup`, regress step `jack-hup`) | `jack 'DP0 Jack': error or hang-up`, `switches 0x2 -> 0x0`, `route 'dp': availability 2 -> 1`, devices 0 and 1 move to `speaker`, PAL gets `DEVICE_CONNECTION id=9 connected=0` |
+| 112 | A `pal.connection` route without a jack | the `dp` route without `jack` (`jack-open.sh noconn`, regress step `jack-noconn`) | `dp` is available at once, PAL gets `DEVICE_CONNECTION id=9 connected=1` when the card starts and `connected=0` when PipeWire stops |
+| 113 | The card fails to start after PAL was told | as 112 with a test build whose device creation fails (`stub-build/build-failinit.sh`, `jack-open.sh initfail`, regress step `jack-initfail`) | `can't create the device`, then `PAL device 9 disconnected`: PAL gets `connected=1` and `connected=0` |
+
+Tests 110 and 111 ran on the stub only. The `LD_PRELOAD` shim `stub-build/fakeinput.c` now also answers `EVIOCGBIT(0)` (every fake device reports `EV_SW`, unless the file `eventN.noswitch` exists) and can open a jack FIFO read-only (`eventN.hupmode`), so that the last writer closing gives POLLHUP. The script is `pw-ref/testrun/jack-open.sh`.
+
+Tests 112 and 113 ran on the stub only (`pw-ref/testrun/jack-open.sh`; the failing start needs a test-only copy of the card source built by `stub-build/build-failinit.sh`).
+
+Tests 1 to 16 and 19 were run against PipeWire 1.6.12, WirePlumber 0.5.21 and
+`pipewire-pulse`, with a stub in place of PAL and AGM and with emulated jacks.
+Test 19 compared the stub's PAL call log with the unmodified HEAD plugin: the
+same calls, in a different order only where independent streams were torn down.
+Those runs used no real PAL, real jacks, or DP and HDMI hardware.
+Tests 33 to 48 were run the same way, with a stub that logs `pal_stream_set_volume` (and the level of what `pal_stream_write` receives, so that a double volume would show).
+Tests 21 to 32 were run the same way. The sound card name came from the
+`card.sound-card` argument in every daemon test, because the development
+machine has no `/proc/asound/cards` (the second half of test 27 ran in that
+state). The parser for that file and the key derivation were checked
+separately, in a small program outside the repository, against sample `cards`
+files (a USB card first, gaps in the numbering, no card, a name with trailing
+blanks) and against the logic of PAL's `getFileNameExtn`.
+Tests 33 to 40 were run the same way, with two running playbacks (test 36 with
+the keep-route hook installed).
+Test 17 was not run, because the stub has no codec path. For test 18 only the
+node properties were checked (no `device.id`, no card binding).
+
+A part of the list was then run on a real board: Debian 13 on arm64, sound
+card `GLYMUR-CRD`, PipeWire 1.6.9, WirePlumber 0.5.12, the real PAL, and the
+installed package. The target entry came from the board's `/proc/asound/cards`
+(`GLYMUR_CRD`, seven routes, `dp1` skipped). Tests 5, 6, 12 (the sinks), 14, 31
+and 32 gave the expected result, and playback in several formats and capture on
+`builtin-mic` ran on the speaker routes. The input devices could not be opened
+there (the user was not in the `input` group), so every jack was reported as
+not found and tests 7 to 11 and 23 were not run. Tests 15 and 16 need a fault
+or a slow start in PAL, tests 17 and 18 were left out, `pactl` is not installed
+on that board (tests 2 to 4 used `pw-dump` and `wpctl`), and the tests that
+need the wired headset were not completed there. With the route priorities of
+`pw-pal-card.conf` (speaker 200, headphones 150) every device started on
+`speaker` or `builtin-mic` and the default sink and source were set. With the
+earlier priorities (headphones and `headset-mic` above the speaker) the same
+board started on the headset routes.

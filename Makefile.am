@@ -2,7 +2,9 @@ pkgconfigdir = $(libdir)/pkgconfig
 pkgconfig_DATA = pw-pal.pc
 EXTRA_DIST = $(pkgconfig_DATA) configs/pw-pal-card.conf \
 	     configs/wireplumber/50-pal-keep-route.conf configs/wireplumber/pal-keep-route.lua \
-	     configs/pw-pal-targets.conf
+	     configs/wireplumber/51-pal-no-dsp.conf configs/pw-pal-rates.conf \
+	     configs/pw-pal-targets.conf \
+	     docs/pal-card.md docs/pal-audio-format.md
 
 AM_CFLAGS = -Wno-unused-parameter -Wno-unused-result
 
@@ -40,6 +42,10 @@ install-exec-hook:
 #   configs/pw-pal-targets.conf  /etc/pipewire/pipewire.conf.d/pw-pal-targets.conf
 #       Supported PAL devices per sound card.  It goes next to the card
 #       configuration and is only read by the card module.
+#   configs/pw-pal-rates.conf    /etc/pipewire/pipewire.conf.d/pw-pal-rates.conf
+#       Optional.  Lets the graph run at the rate of the client instead of
+#       always 48000 Hz, so PAL opens with that rate and PipeWire does not
+#       resample.
 #   configs/wireplumber/50-pal-keep-route.conf
 #                                /etc/wireplumber/wireplumber.conf.d/50-pal-keep-route.conf
 #   configs/wireplumber/pal-keep-route.lua
@@ -47,6 +53,12 @@ install-exec-hook:
 #       Optional pair: the .conf loads the .lua, which keeps the active route
 #       of a PAL card device unless something that can serve that device
 #       changed.  Install both or neither.
+#   configs/wireplumber/51-pal-no-dsp.conf
+#                                /etc/wireplumber/wireplumber.conf.d/51-pal-no-dsp.conf
+#       Optional.  Lets a stream open PAL with the rate, channels and format
+#       the client asked for.  It sets node.features.audio.no-dsp, a global
+#       WirePlumber setting, so it applies to every audio device WirePlumber
+#       manages and not only to PAL.
 #
 # configs/60-disable-alsa.lua is neither installed nor read by anything: only
 # the 60-disable-alsa.conf next to it is installed.
