@@ -240,6 +240,16 @@ struct pw_userdata {
 
     struct spa_source *jack_src;
     struct spa_source *vol_event;   /* publishes the volume Props on the main loop */
+    /*
+     * A pal_stream_open that waits for the close of a stream of the same PAL type (pw_pal_start_deferred()): start_event
+     * runs the start on the main loop when the closer thread is done; start_waiting and start_next are the node's place
+     * in pw_pal_start_waiters, start_deferred_ns the time it was deferred (log only).  The first three are guarded by
+     * pw_pal_closers_lock.
+     */
+    struct spa_source *start_event;
+    struct pw_userdata *start_next;
+    bool start_waiting;
+    uint64_t start_deferred_ns;
     int jack_fd;
     char jack_name[MAX_NAME_LENGTH];
 
@@ -549,6 +559,12 @@ struct pw_pal_io {
 #define PW_PAL_IO_SLOW_MIN_MS 100
 /* shutdown waits at most this long for streams that are closing in the background */
 #define PW_PAL_CLOSER_WAIT_MS 20000
+/*
+ * A PAL stream waits at most this long before pal_stream_start() for the streams that are closing on the same devices
+ * (pw_pal_wait_closers()).  A close takes the stop (which waits for the stream's own start) and the close: about 60 to
+ * 120 ms for the deep buffer sink on the target.
+ */
+#define PW_PAL_START_GATE_MS 500
 
 static uint64_t pw_pal_now_ns(void)
 {
@@ -1205,7 +1221,90 @@ static int pw_pal_pending_threads(void)
 struct pw_pal_closer_arg {
     struct pw_pal_io *io;
     pal_stream_handle_t  *handle;
+    struct pw_pal_closer_arg *next;     /* pw_pal_closers, under pw_pal_closers_lock */
+    pal_device_id_t       dev[MAX_DEVICES];     /* devices the stream ran on */
+    uint32_t              n_dev;
+    uint32_t              type;                 /* PAL stream type and direction, see pw_pal_start_deferred() */
+    uint32_t              dir;
 };
+
+/*
+ * The closer threads that have not finished, with the devices of their streams.  PAL streams of one device share the DSP
+ * backend of it (the speaker's MI2S backend, for the low latency and the deep buffer sink alike): pal_stream_start() of a
+ * new stream returned -ENODEV (-19) on the target when the stop or the close of the previous stream of the same device
+ * ran at the same time.  The start waits for these, see pw_pal_wait_closers().  The open of a new stream of the same PAL
+ * type and direction is deferred until they are gone, see pw_pal_start_deferred().
+ *
+ * pw_pal_start_waiters are the nodes with such a deferred open.  The closer that was the last of their PAL type and
+ * direction signals their start_event (main loop) when it unlinks itself.  Both lists and the nodes' start_event,
+ * start_waiting and start_next are guarded by pw_pal_closers_lock, so that a node cannot register after the closer it
+ * waits for has looked, and a node that is destroyed is off the list before its event goes.
+ */
+static pthread_mutex_t pw_pal_closers_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct pw_pal_closer_arg *pw_pal_closers;
+static struct pw_userdata *pw_pal_start_waiters;
+
+/* is a stream of this PAL stream type and direction being stopped or closed?  pw_pal_closers_lock held */
+static bool pw_pal_closing_type_locked(uint32_t type, uint32_t dir)
+{
+    const struct pw_pal_closer_arg *c;
+
+    for (c = pw_pal_closers; c; c = c->next)
+        if (c->type == type && c->dir == dir)
+            return true;
+    return false;
+}
+
+/* pw_pal_closers_lock held: run the deferred opens whose PAL type and direction has no closer left */
+static void pw_pal_wake_deferred_starts_locked(void)
+{
+    struct pw_userdata **pp = &pw_pal_start_waiters, *u;
+
+    while ((u = *pp) != NULL) {
+        if (pw_pal_closing_type_locked(u->stream_attributes->type, u->stream_attributes->direction)) {
+            pp = &u->start_next;
+            continue;
+        }
+        *pp = u->start_next;
+        u->start_next = NULL;
+        u->start_waiting = false;
+        pw_loop_signal_event(pw_context_get_main_loop(u->context), u->start_event);
+    }
+}
+
+static void pw_pal_closers_unlink(struct pw_pal_closer_arg *c)
+{
+    struct pw_pal_closer_arg **pp;
+
+    pthread_mutex_lock(&pw_pal_closers_lock);
+    for (pp = &pw_pal_closers; *pp; pp = &(*pp)->next) {
+        if (*pp == c) {
+            *pp = c->next;
+            break;
+        }
+    }
+    pw_pal_wake_deferred_starts_locked();
+    pthread_mutex_unlock(&pw_pal_closers_lock);
+}
+
+/* is a stream that ran on one of these devices being stopped or closed? */
+static bool pw_pal_closing_on(const pal_device_id_t *ids, uint32_t n)
+{
+    const struct pw_pal_closer_arg *c;
+    bool busy = false;
+    uint32_t i, j;
+
+    pthread_mutex_lock(&pw_pal_closers_lock);
+    for (c = pw_pal_closers; c && !busy; c = c->next)
+        for (i = 0; i < c->n_dev && !busy; i++)
+            for (j = 0; j < n; j++)
+                if (c->dev[i] == ids[j]) {
+                    busy = true;
+                    break;
+                }
+    pthread_mutex_unlock(&pw_pal_closers_lock);
+    return busy;
+}
 
 static void *pw_pal_closer_thread(void *arg)
 {
@@ -1233,6 +1332,7 @@ static void *pw_pal_closer_thread(void *arg)
                 "pal_stream_stop took %u ms, pal_stream_close took %u ms",
                 c->handle, (uint32_t)((t1 - t0) / 1000000ull),
                 (uint32_t)((t2 - t1) / 1000000ull), (uint32_t)((t3 - t2) / 1000000ull));
+    pw_pal_closers_unlink(c);
     free(c);
     __atomic_sub_fetch(&pw_pal_pending_closers, 1, __ATOMIC_SEQ_CST);
     return NULL;
@@ -1246,10 +1346,16 @@ static void *pw_pal_closer_thread(void *arg)
  * pal_stream_set_device() with PAL's stream mutex, and pal_stream_stop() and
  * pal_stream_close() take time of their own.  The closer thread joins the
  * I/O thread first (w is NULL for a stream without one), then stops and closes.
- * The node can open a new PAL stream at once; the old one is a different
- * handle.
+ * The node can open a new PAL stream at once (the old one is a different
+ * handle), but the new stream does not start before this closer is done when
+ * both run on the same devices (pw_pal_wait_closers()), and it is not opened
+ * before it when both are of the same PAL stream type and direction
+ * (pw_pal_start_deferred()).  ids and n are the devices of the stream, type and
+ * dir its PAL stream type and direction.
  */
-static int pw_pal_close_in_background(struct pw_pal_io *w, pal_stream_handle_t *handle)
+static int pw_pal_close_in_background(struct pw_pal_io *w, pal_stream_handle_t *handle,
+                                      const pal_device_id_t *ids, uint32_t n,
+                                      uint32_t type, uint32_t dir)
 {
     struct pw_pal_closer_arg *c = calloc(1, sizeof(*c));
     pthread_t t;
@@ -1258,9 +1364,18 @@ static int pw_pal_close_in_background(struct pw_pal_io *w, pal_stream_handle_t *
         return -ENOMEM;     /* the caller stops and closes in place */
     c->io = w;
     c->handle = handle;
+    c->n_dev = n > MAX_DEVICES ? MAX_DEVICES : n;
+    memcpy(c->dev, ids, c->n_dev * sizeof(c->dev[0]));
+    c->type = type;
+    c->dir = dir;
+    pthread_mutex_lock(&pw_pal_closers_lock);
+    c->next = pw_pal_closers;
+    pw_pal_closers = c;
+    pthread_mutex_unlock(&pw_pal_closers_lock);
     __atomic_add_fetch(&pw_pal_pending_closers, 1, __ATOMIC_SEQ_CST);
     if (pthread_create(&t, NULL, pw_pal_closer_thread, c) != 0) {
         __atomic_sub_fetch(&pw_pal_pending_closers, 1, __ATOMIC_SEQ_CST);
+        pw_pal_closers_unlink(c);
         free(c);
         return -EAGAIN;
     }
@@ -1440,6 +1555,112 @@ static bool pw_pal_helper_current(const struct pw_pal_helper_arg *a)
     return a->udata->stream_handle == a->handle &&
            a->udata->open_gen == a->gen &&
            !a->udata->stop_requested;
+}
+
+/*
+ * Before pal_stream_start(): wait for the streams that are being stopped and closed on the devices of this one (see
+ * pw_pal_closers).  A start that overlaps such a stop or close returns -ENODEV on the target, which is what a format change
+ * does: the plugin closes the stream it had just started and opens another one on the same device.  The wait is bounded
+ * (PW_PAL_START_GATE_MS); after it the start goes ahead as it would without the wait.  Called without stream_lock.
+ * A helper thread (a != NULL) gets false when its stream was closed while it waited; the capture start (a == NULL) runs
+ * on the main loop and waits there for the same short time the start itself takes.
+ */
+static bool pw_pal_wait_closers(struct pw_userdata *udata, const struct pw_pal_helper_arg *a)
+{
+    pal_device_id_t ids[MAX_DEVICES];
+    uint64_t t0 = 0;
+    uint32_t n;
+
+    for (;;) {
+        bool current = true;
+
+        pthread_mutex_lock(&udata->stream_lock);
+        if (a)
+            current = pw_pal_helper_current(a);
+        n = udata->active_no_of_devices;
+        memcpy(ids, udata->active_device_id, sizeof(ids));
+        pthread_mutex_unlock(&udata->stream_lock);
+        if (!current)
+            return false;
+        if (!pw_pal_closing_on(ids, n))
+            break;
+        if (t0 == 0) {
+            t0 = pw_pal_now_ns();
+            pw_log_info("pal_stream_start waits for the PAL stream that is closing on the same device");
+        } else if (pw_pal_now_ns() - t0 > (uint64_t)PW_PAL_START_GATE_MS * 1000000ull) {
+            pw_log_warn("a PAL stream is still closing on the same device after %d ms, starting anyway",
+                        PW_PAL_START_GATE_MS);
+            return true;
+        }
+        usleep(1000);
+    }
+    if (t0)
+        pw_log_info("pal_stream_start waited %u ms for the PAL stream that was closing on the same device",
+                    (uint32_t)((pw_pal_now_ns() - t0) / 1000000ull));
+    return true;
+}
+
+/*
+ * Before pal_stream_open(): is a stream of the same PAL stream type and direction still being closed?  PAL gives every
+ * stream the lowest free instance number of its type and direction when it is opened (ResourceManager::
+ * getStreamInstanceID(), the graph key 0xAB000000) and takes it back when the stream is closed (~StreamPCM).  A format
+ * change closes the stream the node had and opens another one at once: while the old one is still being stopped and closed
+ * its instance 1 is taken, so the new stream is opened with instance 2, and the target has no graph for that (graph_open:
+ * "failed to open plugin", pal_stream_start returns -19).  With the old stream gone the new one gets instance 1 again.
+ *
+ * True: the open is deferred, the caller returns without opening.  The node is put on pw_pal_start_waiters and the closer
+ * thread that ends the last close of this type and direction signals start_event; pw_pal_start_event() then runs the start
+ * on the main loop.  Nothing waits for a time and nothing blocks: the closer can take as long as PAL needs, and the main
+ * loop (and the data thread, which starts a playback stream whose buffers arrive without one) keep running meanwhile.
+ * False: no such close is under way (or the node has no event), the caller opens now.  Two streams that are really open at
+ * the same time (two clients on nodes of the same PAL type) still get instances 1 and 2, as PAL intends.  Called without
+ * stream_lock; a start that is already deferred stays so.
+ */
+static bool pw_pal_start_deferred(struct pw_userdata *udata)
+{
+    uint32_t type = udata->stream_attributes->type, dir = udata->stream_attributes->direction;
+    bool deferred = false, first = false;
+
+    pthread_mutex_lock(&pw_pal_closers_lock);
+    if (udata->start_event != NULL && pw_pal_closing_type_locked(type, dir)) {
+        deferred = true;
+        if (!udata->start_waiting) {
+            udata->start_waiting = true;
+            udata->start_deferred_ns = pw_pal_now_ns();
+            udata->start_next = pw_pal_start_waiters;
+            pw_pal_start_waiters = udata;
+            first = true;
+        }
+    }
+    pthread_mutex_unlock(&pw_pal_closers_lock);
+    if (first)
+        pw_log_info("pal_stream_open is deferred until the PAL stream of the same type that is closing is gone "
+                    "(PAL would give the new one instance 2)");
+    return deferred;
+}
+
+/* the node goes away: off pw_pal_start_waiters, and the event is destroyed where no closer can signal it any more */
+static void pw_pal_start_event_destroy(struct pw_userdata *udata)
+{
+    struct pw_userdata **pp;
+    struct spa_source *src;
+
+    pthread_mutex_lock(&pw_pal_closers_lock);
+    if (udata->start_waiting) {
+        for (pp = &pw_pal_start_waiters; *pp; pp = &(*pp)->start_next) {
+            if (*pp == udata) {
+                *pp = udata->start_next;
+                break;
+            }
+        }
+        udata->start_next = NULL;
+        udata->start_waiting = false;
+    }
+    src = udata->start_event;
+    udata->start_event = NULL;
+    pthread_mutex_unlock(&pw_pal_closers_lock);
+    if (src)
+        pw_loop_destroy_source(pw_context_get_main_loop(udata->context), src);
 }
 
 /*
@@ -2079,6 +2300,11 @@ static void *pw_pal_starter_thread(void *arg)
         goto out;
     }
 
+    if (!pw_pal_wait_closers(udata, a)) {
+        /* forget_stream_locked() reset ctl_helpers with the stream */
+        pw_log_info("starter thread: the stream was closed while it waited to start");
+        goto out;
+    }
     pw_log_info("starter thread: calling pal_stream_start");
     t_start = pw_pal_now_ns();
     pw_pal_ctl_begin(&udata->ctl, "pal_stream_start");
@@ -3325,7 +3551,10 @@ static int pw_pal_close_stream_locked(struct pw_userdata *udata)
                 usleep(100);
             pw_pal_io_request_stop(w);
         }
-        rc = pw_pal_close_in_background(w, udata->stream_handle);
+        rc = pw_pal_close_in_background(w, udata->stream_handle, udata->active_device_id,
+                                        udata->active_no_of_devices,
+                                        udata->stream_attributes->type,
+                                        udata->stream_attributes->direction);
         if (rc == 0) {
             pw_pal_forget_stream_locked(udata);
             return 0;
@@ -3645,8 +3874,10 @@ static void pw_pal_stream_start(struct pw_userdata *udata)
     struct pw_pal_helper_arg *sa;
     pal_stream_handle_t *open_handle;
     uint32_t open_gen;
-    udata->pal_ready = false;
-    udata->pal_wait_logged = false;
+
+    /* the stream of the same PAL type that this node closed is still going: pw_pal_start_event() calls again */
+    if (pw_pal_start_deferred(udata))
+        return;
 
     /*
      * Open with the devices of the current route.  Under the lock so that a
@@ -3654,6 +3885,13 @@ static void pw_pal_stream_start(struct pw_userdata *udata)
      * stream that is marked as starting (and defers the switch).
      */
     pthread_mutex_lock(&udata->stream_lock);
+    if (udata->stream_handle != NULL) {
+        /* a deferred open that another start has overtaken */
+        pthread_mutex_unlock(&udata->stream_lock);
+        return;
+    }
+    udata->pal_ready = false;
+    udata->pal_wait_logged = false;
     rc = pw_pal_apply_negotiated_format(udata);
     if (rc) {
         pthread_mutex_unlock(&udata->stream_lock);
@@ -3723,8 +3961,10 @@ static void pw_pal_stream_start(struct pw_userdata *udata)
     }
     if (!udata->isplayback) {
         /* capture: start synchronously then launch reader thread */
-        uint64_t t_start = pw_pal_now_ns();
+        uint64_t t_start;
 
+        pw_pal_wait_closers(udata, NULL);
+        t_start = pw_pal_now_ns();
         rc = pal_stream_start(udata->stream_handle);
         if (rc) {
             pw_log_error("pal_stream_start failed, error %d\n", rc);
@@ -3803,6 +4043,25 @@ exit:
     return;
 
 }
+
+/*
+ * Main loop: the last close of this node's PAL stream type and direction has finished (pw_pal_wake_deferred_starts_locked()),
+ * so the open that was deferred (pw_pal_start_deferred()) goes ahead.  A node that left STREAMING meanwhile is not started:
+ * its next Start asks again.  A stream that another start has opened meanwhile is left alone by pw_pal_stream_start().
+ */
+static void pw_pal_start_event(void *data, uint64_t count)
+{
+    struct pw_userdata *udata = data;
+    const char *error;
+
+    if (pw_stream_get_state(udata->stream, &error) != PW_STREAM_STATE_STREAMING ||
+        udata->stream_handle != NULL)
+        return;
+    pw_log_info("pal_stream_open goes ahead: the PAL stream of the same type that was closing is gone, %u ms after "
+                "the open was deferred", (uint32_t)((pw_pal_now_ns() - udata->start_deferred_ns) / 1000000ull));
+    pw_pal_stream_start(udata);
+}
+
 static void pw_pal_change_stream_state(void *d, enum pw_stream_state old,
         enum pw_stream_state state, const char *error)
 {
@@ -4305,6 +4564,12 @@ static int pw_pal_create_stream(struct pw_userdata *udata)
         udata->vol_event = pw_loop_add_event(pw_context_get_main_loop(udata->context),
                 pw_pal_volume_props_event, udata);
         pw_pal_volume_props_publish(udata);
+        pthread_mutex_lock(&pw_pal_closers_lock);
+        udata->start_event = pw_loop_add_event(pw_context_get_main_loop(udata->context),
+                pw_pal_start_event, udata);
+        pthread_mutex_unlock(&pw_pal_closers_lock);
+        if (udata->start_event == NULL)
+            pw_log_warn("no event for a deferred pal_stream_open: it will not wait for a close of the same PAL type");
     }
 
     if (udata->is_offload)
@@ -4348,6 +4613,8 @@ static void pw_pal_userdata_destroy(struct pw_userdata *udata)
     /* no route change may reach the node while it is torn down */
     pw_pal_card_unbind_node(udata->card_binding);
     udata->card_binding = NULL;
+    /* no deferred open may run for a node that is torn down; its own close below is not waited for */
+    pw_pal_start_event_destroy(udata);
     close_pal_stream(udata);
     /*
      * A stream that was stuck in a write is closed by a background thread; PAL

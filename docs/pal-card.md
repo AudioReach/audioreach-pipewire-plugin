@@ -309,7 +309,9 @@ hands over.
   stop, and a short-lived closer thread waits for it (it plays out what is
   queued, at most 500 ms, and a write in flight returns when the DSP lets go
   of it: PAL cannot stop a stream in the middle of a write), stops the PAL
-  stream and closes it. The node can open a new PAL stream at once. PipeWire's
+  stream and closes it. The node can open a new PAL stream at once, but the
+  start of it waits for this close when both run on the same device (see
+  "Start, stop and device switch while audio runs"). PipeWire's
   own shutdown, and the removal of a node, wait for such a thread (up to 20 s)
   before `pal_deinit()`. The closer logs how long each step took (`PAL stream
   P closed in the background: I/O thread ended after N ms, pal_stream_stop
@@ -424,6 +426,51 @@ stream or lose audio that does not have to be lost.
   stop waits for it there and not on the main loop), or only the time
   `pal_stream_stop()` and `pal_stream_close()` take. A helper finds its stream
   gone when its call returns and does nothing more.
+* **A start waits for a close on the same device.** The streams of one PAL
+  device share its DSP backend (the speaker's `MI2S-LPAIF_SDR-RX-PRIMARY`
+  for both `pal_sink_ll` and `pal_sink_db`). On the target the
+  `pal_stream_start()` of a new stream returned -19 (`ENODEV`) when the stop or
+  the close of the previous stream of that device ran at the same time: a
+  client whose format differs from the default one makes the plugin close the
+  stream it has just started and open another at once, and the close of the
+  first (its stop waits for its own 60 ms start) tore the backend down under
+  the second start. The closer thread therefore lists the devices of the
+  stream it closes, and the playback starter thread (and the synchronous
+  capture start) waits before `pal_stream_start()` until no closer is left for
+  one of its devices (`pal_stream_start waited N ms for the PAL stream that was
+  closing on the same device`), at most 500 ms; after that it starts as before
+  (`a PAL stream is still closing on the same device after 500 ms, starting
+  anyway`). A stream that is closed while its starter waits is not started.
+  The wait covers the closes that began before the start; one that begins
+  while another stream's start is running on the same device is not covered.
+  A capture stream is started on the main loop, so it waits there for the
+  closer (about the time the start takes).
+* **An open waits for a close of the same stream type.** PAL gives every
+  stream the lowest free instance number of its stream type and direction when
+  it is *opened* (`ResourceManager::getStreamInstanceID()`, the graph key
+  `0xAB000000`) and takes it back when the stream is closed (`~StreamPCM`). A
+  format change closes the node's PAL stream in the background and opens the
+  next one at once, so for a moment the old stream still holds instance 1 and
+  the new one is opened with instance 2. The ACDB of the target has no graph
+  for it: `graph_open` logs `pcm_plug_open: failed to open plugin` and
+  `pal_stream_start()` returns -19. The start wait above comes too late for
+  this, the instance is fixed at the open. The closer list therefore also
+  holds the PAL stream type and direction of the stream. Before
+  `pal_stream_open()`, `pw_pal_stream_start()` asks `pw_pal_start_deferred()`:
+  when a closer of that type and direction is left, the open is deferred
+  (`pal_stream_open is deferred until the PAL stream of the same type that is
+  closing is gone`), the node goes on a list, and `pw_pal_stream_start()`
+  returns. The closer thread that ends the last close of that type and
+  direction signals the node's event, and the main loop runs the start
+  (`pal_stream_open goes ahead: ... N ms after the open was deferred`). There
+  is no time limit and nothing blocks: the main loop and the data thread keep
+  running while PAL closes, however long that takes. A node that left
+  STREAMING meanwhile is not started (its next Start asks again), a stream
+  another start has opened meanwhile is left alone, and a node that is torn
+  down leaves the list first. Two streams that are really open at the same
+  time (two clients on nodes of one PAL type, for example `pal_source_mic_db`
+  and a second capture client) still get instances 1 and 2: that needs the
+  instance 2 graph in the ACDB and the plugin cannot change it.
 * **What is lost.** Audio that arrives while `pal_stream_start()` runs is not
   played (logged as `N ms of audio arrived while PAL was starting and was not
   played`). After a long switch the writer's lag rule drops the oldest of what
@@ -735,6 +782,7 @@ Lines to look for (the system-wide service names differ on Yocto):
 | `pal_stream_write failed: E while PAL is busy with <PAL call>, trying again` | a failed write while a control call runs; the data is kept |
 | `PAL stream P closed in the background: I/O thread ended after N ms, pal_stream_stop took N ms, pal_stream_close took N ms` | **the end of every PAL stream**: how long the writer or reader needed to end, and the two PAL calls took (a long first number is a write or read stuck in the DSP, or a start or a switch that was running) |
 | `a PAL stream is still closing or being paused after N ms` | the destroy of a node waited for a close, start, device switch or pause/flush thread that did not end in time (it waits 20 s at most) |
+| `pal_stream_open is deferred until the PAL stream of the same type that is closing is gone`, then `pal_stream_open goes ahead: ... N ms after the open was deferred` | a format change opened a new PAL stream right after closing the old one of the same type and direction; the open waited for the close so that PAL hands out instance 1 and not instance 2 (no graph for it on the target, -19 at the start). Without these lines `getSelectorValues: Instance: 2` in the PAL log marks a stream that was opened while another of its type was still open |
 | `keeping route 'R' on device ID D` (WirePlumber) | keep-route hook acted |
 | `sound card 'S': using the pal.targets entry 'K' with N supported PAL device(s)` | target entry chosen |
 | `route 'R' skipped: PAL device D is not supported on sound card 'S' (pal.targets entry 'K')` | route not published |
@@ -842,6 +890,15 @@ PAL device ids: 3 speaker, 4 wired headset, 9 aux digital (DP), 10 HDMI.
 | 92 | Slow flush | `PAL_STUB_PAUSE_MS`, `FLUSH_MS` and `RESUME_MS` 300 each (`flush-slow`) | the main loop answers within 22 ms; the audio that arrives during the 900 ms of PAL calls does not fit: 11 buffers dropped (ring full) and one lag trim of 642 ms, about 0.9 s of the ramp is skipped in all (`gaps.py` shows the wrap of the ramp as "repeated"), nothing is played twice |
 | 93 | Drain | `Drain` during a ramp on `pal_sink_ll` (`drain-ll`) | `drain: done after 20 ms` to `29 ms`: the writer plays out the queue up to the write position of the command, audio that keeps coming does not extend it; no gap, no PAL drain call for a PCM stream |
 | 94 | Drain while corked | Drain 0.3 s into a cork (`drain-paused`) | `drain: the stream is paused, nothing to play out`; only the cork's own pause and resume reach the stub |
+| 95 | A format change on the deep buffer sink | 8 kHz mono and 44.1 kHz stereo clients on `pal_sink_db`, 6 rounds each, `PAL_STUB_START_FAIL_ON_CLOSING=1`, `START_MS` 60 (`start-overlap.sh play`, regress step `so-play`) | the new stream's start waits for the close of the old one on the same device; no `pal_stream_start` returns -19, 0 bad rounds of 12, the last stream of every round moved audio. Without the wait the same run fails in about half of the rounds |
+| 96 | A format change on the low latency sink | as 95 on `pal_sink_ll` (`play-ll`, `so-play-ll`) | 0 bad rounds of 12; a round that opens two streams (the 44.1 kHz stereo one) starts both |
+| 97 | A format change on a capture source | 8 kHz mono and 44.1 kHz stereo clients on `pal_source_mic_db` (`rec`, `so-rec`) | the synchronous capture start waits for the close that is under way; 0 bad rounds of 12, reads on the last stream |
+| 98 | A playback client leaves, the next one starts at once | two clients of 1.5 s one after the other on `pal_sink_db`, the stop of a stream takes `PAL_STUB_STOP_MS` 150 (`play-b2b`, `so-play-b2b`) | the second start overlaps the first stream's stop and close, and waits for it: 0 bad rounds of 12, no -19 |
+| 99 | A capture client leaves, the next one starts at once | as 98 on `pal_source_mic_db` (`rec-b2b`, `so-rec-b2b`) | 0 bad rounds of 12, all three starts of a round are done and no -19 |
+| 100 | Repeated recording | `pw-cat -r --target pal_source_mic_db` 8 times in one PipeWire session, 6 s each and 2 s apart, stub counter pattern (`capture-repeat.sh`, regress step `cap-repeat`) | 0 blocks of 1024 frames equal to the block before them in every recording, audio in all of them; the log has `dropped stale buffer id` lines at debug level. Without the reset: 54 or 55 repeated blocks (every 5th) in 7 of 8 recordings, the first recording is clean |
+| 101 | Repeated recording, other formats | one PipeWire session, 54 recordings of 4 s with `pw-cat -r --raw` from `pal_source_mic_db` (8000, 16000, 22050, 44100, 48000, 96000, 192000 Hz x s16, s24, s32 x 1, 2 channels) and `pal_source_mic_raw` (8000, 48000, 192000 Hz x s16, s32 x 1, 2 channels), stub counter pattern for 16 and 32 bit samples (`capture-formats.sh rep`, regress step `cap-formats`); a window of 16 frames that equals a non-zero window of the last 16384 frames is a repeated frame | PAL is opened with the rate, channels and bits asked for in every case; 0 repeated frames in all 54 recordings, audio in all, 52 stale ids dropped (the first recording of each node has none). Without the reset: 31 of the 54 recordings have repeated frames (the stale id depends on the consumer before) |
+| 102 | A format change gets PAL instance 2 | the clients of 95 to 99 with `PAL_STUB_INSTANCES=1` (the stub allocates the lowest free instance of a type and direction at the open and frees it at the close; instance 2 has no graph, its start returns -19): `instance-overlap.sh play`, `play-ll`, `rec`, `play-b2b`, `rec-b2b`, regress steps `io-*` | no stream opened with instance 2 (`getSelectorValues: Instance: 2` in the stub log), no -19, every round moved audio; without `pw_pal_start_deferred()` `rec-b2b` and `play-b2b` fail in 12 of 12 rounds |
+| 103 | The close of the previous stream takes very long | `instance-slow-close.sh`, regress step `io-slow-close`: a default 48 kHz client on `pal_source_mic_db` leaves, its PAL close takes 3 s (`PAL_STUB_CLOSE_MS=3000`, the instance stays taken), a 44.1 kHz client starts at once; a probe asks `pw-cli info 0` every 100 ms meanwhile | the open is deferred (`pal_stream_open is deferred ...`) and goes ahead 2990 ms later (`pal_stream_open goes ahead: ... N ms after the open was deferred`), no instance 2, no -19, the second stream moved audio, the worst answer of the main loop was 39 ms. Without `pw_pal_start_deferred()`: instance 2 and -19 |
 | 104 | PipeWire stops while the PAL start is running | `PAL_STUB_START_MS=2000`, a playback client, SIGTERM 0.6 s later (`destroy-in-helper.sh start`, regress step `dih-start`) | PipeWire exits after `pal_stream_start` returned (about 1.5 s after SIGTERM), then stop and close; no crash, no `still closing` error |
 | 105 | PipeWire stops while the device switch is running | `PAL_STUB_SET_DEVICE_MS=2000`, headphones plugged, SIGTERM 0.5 s later (`destroy-in-helper.sh switch`, regress step `dih-switch`) | PipeWire exits after `pal_stream_set_device` returned (about 2 s), then stop and close; no crash |
 | 106 | PipeWire stops while a pause is running | `PAL_STUB_PAUSE_MS=2000`, a client that corks after 1.5 s, SIGTERM 0.6 s later (`destroy-in-helper.sh pause`, regress step `dih-pause`) | PipeWire exits after `pal_stream_pause` returned, then stop and close while paused; no crash |
