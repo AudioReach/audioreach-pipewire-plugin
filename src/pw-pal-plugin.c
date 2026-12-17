@@ -235,6 +235,12 @@ struct pw_userdata {
     size_t source_buf_count;
     size_t sink_buf_size;
     size_t sink_buf_count;
+    /*
+     * The IO_Buffers area of the node's port, as the stream gave it to io_changed
+     * (NULL while the port has no link).  Only a capture node uses it, see
+     * pw_pal_capture_reset_io().
+     */
+    struct spa_io_buffers *buf_io;
     bool pal_ready;
     bool pal_wait_logged;
 
@@ -2457,6 +2463,7 @@ static void pw_pal_destroy_stream(void *d)
 
     spa_hook_remove(&udata->stream_listener);
     udata->stream = NULL;
+    udata->buf_io = NULL;
     /*
      * pw_stream_new() gave the stream ownership of stream_props and the stream
      * frees them as it goes away.  Forget them here, or pw_pal_userdata_destroy()
@@ -4396,10 +4403,62 @@ static void pw_pal_change_stream_param(void *data, uint32_t id, const struct spa
     }
 }
 
+/*
+ * A capture node must not start a link with a buffer id left in its IO area.
+ *
+ * A pw_stream that produces data gets a buffer back when the consumer sets
+ * io->buffer_id with status NEED_DATA, and the stream's process step then puts
+ * that buffer in the queue process() dequeues from.  When a link goes away the
+ * stream forgets its buffers, but it clears the id only if the area still says
+ * HAVE_DATA.  A consumer that has just returned its last buffer leaves NEED_DATA
+ * and that id behind.  The next link gives the stream its buffers again, all of
+ * them free, and the first cycle then returns the stale id as well: one buffer is
+ * in the queue twice and the queue has one entry more than there are buffers.
+ * process() is then handed the same buffer twice in a row, and it writes the
+ * next block into the buffer the consumer is still reading.  A recording shows
+ * it as every (buffers + 1)th block being a copy of the block before it, the
+ * real one lost.
+ *
+ * The buffers have just been set up and nothing has been returned yet, so an id
+ * that is not data on its way to the consumer is stale: the area is cleared of
+ * it when it is handed over and again when the buffers arrive, whichever comes
+ * last.  The area is only written here, in the main loop, while the node is not
+ * running; the stream itself clears it in the same place when it drops its buffers.
+ */
+static void pw_pal_capture_reset_io(struct pw_userdata *udata)
+{
+    struct spa_io_buffers *io = udata->buf_io;
+
+    if (!udata->isplayback && io != NULL &&
+        io->status != SPA_STATUS_HAVE_DATA && io->buffer_id != SPA_ID_INVALID) {
+        pw_log_debug("%s: dropped stale buffer id %u from the io area",
+                udata->stream_props ? pw_properties_get(udata->stream_props, PW_KEY_NODE_NAME) : "",
+                io->buffer_id);
+        io->buffer_id = SPA_ID_INVALID;
+    }
+}
+
+static void pw_pal_stream_io_changed(void *data, uint32_t id, void *area, uint32_t size)
+{
+    struct pw_userdata *udata = data;
+
+    if (id != SPA_IO_Buffers)
+        return;
+    udata->buf_io = (area != NULL && size >= sizeof(struct spa_io_buffers)) ? area : NULL;
+    pw_pal_capture_reset_io(udata);
+}
+
+static void pw_pal_stream_add_buffer(void *data, struct pw_buffer *buffer)
+{
+    pw_pal_capture_reset_io(data);
+}
+
 static const struct pw_stream_events pw_pal_stream_events = {
     PW_VERSION_STREAM_EVENTS,
     .destroy = pw_pal_destroy_stream,
     .state_changed = pw_pal_change_stream_state,
+    .io_changed = pw_pal_stream_io_changed,
+    .add_buffer = pw_pal_stream_add_buffer,
     .process = pw_pal_process_stream,
     .param_changed = pw_pal_change_stream_param,
     .command = pw_pal_stream_command

@@ -372,6 +372,22 @@ and the PAL call differ.
   started`. The PAL start of a source runs in the main loop before the thread
   is created and is logged as `capture: pal_stream_start returned after N ms`.
 
+* A capture node also clears a stale buffer id from its `SPA_IO_Buffers` area
+  (`pw_pal_capture_reset_io()`, called when PipeWire hands the node its io area
+  and its buffers). When a link goes away PipeWire's stream clears the id of
+  the buffer the consumer returned last only if the area says `HAVE_DATA`; a
+  consumer that has just returned its last buffer leaves `NEED_DATA` and a
+  valid id, and the next link's first cycle returns that buffer a second time.
+  The buffer is then in the stream's free queue twice, `process()` is given it
+  twice in a row, and every (buffers + 1)th block of the recording (every 5th
+  with the plugin's 4 buffers) is a copy of the block before it, the real block
+  being lost: a recording sounds robotic. It depends on the state the previous
+  consumer left, so the first recording after a PipeWire start is clean and the
+  repeats start with the second one. The plugin only reads and clears the
+  area through the public `io_changed` and `add_buffer` stream events; a
+  playback node is not touched. The line `X: dropped stale buffer id N from the
+  io area` is logged at debug level (`PIPEWIRE_DEBUG=4`) each time it acts.
+
 What it does not do: like the writer, it cannot make a DSP that delivers no
 data deliver. Capture of a stuck graph is silence until the read returns.
 The reader was only run against the stub; the behaviour of the real capture
@@ -780,6 +796,7 @@ Lines to look for (the system-wide service names differ on Yocto):
 | `pal_stream_set_device failed: E, staying on device A` | PAL refused; route unchanged (the card is told to go back, `device D: stream stayed on route ...`) |
 | `pal_stream_write of N bytes (N ms of audio) took N ms, N ms of it waiting for <PAL call>` | the I/O thread was held up by a PAL start, stop or switch, not by the DSP |
 | `pal_stream_write failed: E while PAL is busy with <PAL call>, trying again` | a failed write while a control call runs; the data is kept |
+| `X: dropped stale buffer id N from the io area` (debug level, `PIPEWIRE_DEBUG=4`) | a capture node cleared the id of a buffer the previous consumer had already returned; without it a recording repeats every 5th block |
 | `PAL stream P closed in the background: I/O thread ended after N ms, pal_stream_stop took N ms, pal_stream_close took N ms` | **the end of every PAL stream**: how long the writer or reader needed to end, and the two PAL calls took (a long first number is a write or read stuck in the DSP, or a start or a switch that was running) |
 | `a PAL stream is still closing or being paused after N ms` | the destroy of a node waited for a close, start, device switch or pause/flush thread that did not end in time (it waits 20 s at most) |
 | `pal_stream_open is deferred until the PAL stream of the same type that is closing is gone`, then `pal_stream_open goes ahead: ... N ms after the open was deferred` | a format change opened a new PAL stream right after closing the old one of the same type and direction; the open waited for the close so that PAL hands out instance 1 and not instance 2 (no graph for it on the target, -19 at the start). Without these lines `getSelectorValues: Instance: 2` in the PAL log marks a stream that was opened while another of its type was still open |
