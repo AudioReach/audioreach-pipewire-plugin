@@ -34,11 +34,14 @@
 #include <spa/param/audio/compressed.h>
 #include <pipewire/impl.h>
 #include <pipewire/i18n.h>
+#include <pipewire/thread.h>
 #include <PalApi.h>
 #include <PalDefs.h>
 #include "fnn_plus_calibration_api_fvxv.h"
 #include <agm/agm_api.h>
 #include <pthread.h>
+#include <semaphore.h>
+#include <sys/prctl.h>
 #include "SoundTriggerUtils.h"
 #include "pw-pal-card.h"
 
@@ -112,6 +115,8 @@ struct sva_runtime {
       FILE *lab_dump_fp;              // raw PCM dump of LAB drain, for debug/verification
 };
 
+
+struct pw_pal_io;
 
 struct pw_userdata {
     struct pw_context *context;
@@ -213,23 +218,33 @@ struct pw_userdata {
     /* playback starter thread */
     pthread_t       starter_thread;
     volatile bool   stream_ready;     /* set true once pal_stream_start returns */
+    uint32_t        start_dropped;    /* frames process() got while pal_stream_start() ran */
     volatile bool   stop_requested;   /* set true when stream must stop */
     uint32_t        open_gen;         /* bumped on every pal_stream_open, under stream_lock */
 
     /* this node holds one reference taken by pal_init(), to be given back with pal_deinit() */
     bool            pal_inited;
 
-    /* capture reader thread */
-    pthread_t       reader_thread;
-    bool            reader_running;
-    uint8_t        *ring_buf;
-    uint32_t        ring_size;      /* must be power-of-two */
-    uint32_t        ring_write;     /* written by reader thread */
-    uint32_t        ring_read;      /* read   by RT process()  */
-    pthread_mutex_t ring_mutex;
-    pthread_cond_t  ring_cond;
+    /*
+     * The thread of a PCM node that makes the blocking PAL calls: the writer
+     * of a sink (the compressed offload sink writes without blocking and keeps
+     * writing from process()) and the reader of a source.
+     *
+     * pal_stream_write() returns only when the DSP has taken the data and
+     * pal_stream_read() only when it has delivered some, and PAL holds the
+     * stream mutex for that long.  Called from process(), that wait happens on
+     * PipeWire's data loop, which every node of the same graph shares: two
+     * nodes on one data loop wait for each other, and the main loop waits for
+     * the data loop whenever it changes the graph.  So process() only copies
+     * between its buffer and a ring, and the thread does the PAL call.
+     * Set by pw_pal_stream_start(), taken away by close_pal_stream(), both under
+     * stream_lock; process() reads it without the lock.
+     */
+    struct pw_pal_io *io;
+    /* process() is between taking the io pointer and the end of the copy */
+    volatile int    io_users;
 
-    bool is_sva;                        
+    bool is_sva;
     enum sva_state sva_state;           
     pal_stream_handle_t *sva_pal_handle;
     struct sva_config sva_cfg;
@@ -398,66 +413,670 @@ static int pw_pal_set_aac_decoder_config(struct pw_userdata *udata)
 static void sva_set_state(struct pw_userdata *udata, enum sva_state next_state);
 static void sva_emit_props_changed(struct pw_userdata *udata);
 static int pw_pal_apply_volume_locked(struct pw_userdata *udata, bool at_start);
-static void *pw_pal_reader_thread(void *arg)
+/*
+ * The thread that makes the blocking PAL calls of a node: pal_stream_write()
+ * for a sink, pal_stream_read() for a source.  See the comment at struct
+ * pw_userdata, io, for why process() does not call them itself.
+ *
+ * Everything the thread uses lives in its own struct, so that it can outlive
+ * the stream it was made for: closing a stream that is stuck inside a PAL
+ * call must not block PipeWire's main loop (see pw_pal_io_stop()).
+ *
+ * One producer and one consumer, no lock.  A sink: process() produces, the
+ * thread consumes and a semaphore wakes it.  A source: the thread produces
+ * and process() consumes; the thread needs no wake up, it waits in
+ * pal_stream_read().
+ */
+struct pw_pal_io {
+    pthread_t       thread;
+    pal_stream_handle_t *handle;
+    bool            capture;    /* a source: the thread reads from PAL */
+    uint32_t        frame_size;
+    uint32_t        rate;
+    volatile bool   running;    /* cleared to stop the thread */
+    volatile bool   failed;     /* sink: pal_stream_write() failed, process() closes the stream */
+    volatile bool   exited;     /* the thread is about to return */
+    /* sink: size of the last buffer process() queued; source: size of a read */
+    volatile uint32_t chunk;
+    /*
+     * sink: size of every PAL write, the buffer size of the stream type
+     * (pw_stream_get_buffer_size()).  The writer waits for that much data and
+     * hands PAL exactly that, whatever size the graph's buffers have.  0: no
+     * fixed size, PAL gets pieces of `chunk`.
+     */
+    uint32_t        period;
+    struct spa_ringbuffer rb;
+    uint8_t        *buf;
+    uint32_t        size;       /* power of two */
+    sem_t           sem;        /* sink only */
+    uint32_t        dropped;    /* sink: buffers process() dropped; source: reads the thread dropped; ring full */
+    uint32_t        trimmed;    /* times the consumer dropped old data that stayed queued (a lag) */
+    uint64_t        drained;    /* sink: bytes played out when the stream was stopped */
+    uint32_t        padded;     /* sink: bytes of silence that filled up the last write */
+    uint32_t        slow;       /* PAL calls that took far longer than their data */
+    uint32_t        errors;     /* source: reads that failed */
+    uint64_t        bytes;      /* bytes handed to PAL, or read from it */
+    uint64_t        max_ns;     /* longest single PAL call */
+};
+
+/* room of the ring, in frames: about 0.7 s at 48 kHz, far more than ever queued */
+#define PW_PAL_IO_RING_FRAMES 32768
+/* the ring of a source holds this many reads */
+#define PW_PAL_IO_CAPTURE_READS 8
+/* a PAL call that takes this many times as long as the audio in it is reported */
+#define PW_PAL_IO_SLOW_FACTOR 4
+#define PW_PAL_IO_SLOW_MIN_MS 100
+/* how long closing a stream waits for the PAL call in flight before it gives up the wait */
+#define PW_PAL_IO_STOP_WAIT_MS 300
+/* shutdown waits at most this long for streams that are closing in the background */
+#define PW_PAL_CLOSER_WAIT_MS 20000
+
+static uint64_t pw_pal_now_ns(void)
 {
-    struct pw_userdata *udata = arg;
-    struct pal_buffer pal_buf;
-    uint8_t *tmp;
-    uint32_t buf_size = udata->source_buf_size;
+    struct timespec ts;
 
-    tmp = calloc(1, buf_size);
-    if (!tmp) {
-        pw_log_error("reader thread: malloc failed");
-        return NULL;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void pw_pal_io_thread_init(const char *name)
+{
+    int res;
+
+    prctl(PR_SET_NAME, name, 0, 0, 0);
+    /*
+     * Like the PulseAudio plugin's I/O threads, ask for the realtime priority
+     * PipeWire uses for its own threads.  Without rtkit or rlimits this fails,
+     * and the thread simply runs at normal priority.
+     */
+    res = pw_thread_utils_acquire_rt((struct spa_thread *)pthread_self(), -1);
+    if (res < 0)
+        pw_log_info("%s: no realtime priority (%s)", name, spa_strerror(res));
+}
+
+/* one PAL call that moved n bytes in t0..t1: count it, and report it if it was far too slow */
+static void pw_pal_io_account(struct pw_pal_io *w, const char *call, uint32_t n,
+        uint64_t t0, uint64_t t1, uint64_t *last_warn_ns)
+{
+    uint64_t audio_ns = (uint64_t)(n / w->frame_size) * 1000000000ull / w->rate;
+    uint64_t slow_ns = SPA_MAX(audio_ns * PW_PAL_IO_SLOW_FACTOR,
+                               (uint64_t)PW_PAL_IO_SLOW_MIN_MS * 1000000ull);
+
+    w->bytes += n;
+    if (t1 - t0 > w->max_ns)
+        w->max_ns = t1 - t0;
+    if (t1 - t0 > slow_ns) {
+        w->slow++;
+        if (t1 - *last_warn_ns > 1000000000ull) {
+            *last_warn_ns = t1;
+            pw_log_warn("%s of %u bytes (%u ms of audio) took %u ms", call, n,
+                        (uint32_t)(audio_ns / 1000000ull), (uint32_t)((t1 - t0) / 1000000ull));
+        }
     }
+}
 
-    pw_log_info("reader thread started, buf_size=%u ring_size=%u",
-                buf_size, udata->ring_size);
+/*
+ * A sink's queue is empty most of the time: process() hands over a buffer of
+ * the graph's size, the writer plays it out in PAL-sized pieces and waits for
+ * the next one.  What stays queued for a whole window is not such a burst but a
+ * lag: the DSP did not take data for a while, or its clock is slower than the
+ * graph's.  Playing it all would keep the stream late for good, so the oldest
+ * part is dropped and one PAL write stays.  A burst, however large (the first
+ * buffers of a stream, a change of the graph's quantum), is played in full
+ * because the queue is empty again before the window ends.
+ */
+#define PW_PAL_IO_LAG_WINDOW_MS 100
+/*
+ * a queue that never gets below this many PAL writes, and not below this many
+ * ms either, is a lag.  The graph and the DSP are not locked to each other, so
+ * a queue of a couple of LL writes (a few ms) comes and goes in normal play;
+ * dropping audio for that would lose data to save a few ms.
+ */
+#define PW_PAL_IO_LAG_WRITES 3
+#define PW_PAL_IO_LAG_MIN_MS 40
+/* closing a stream plays out what is queued, for at most this long */
+#define PW_PAL_IO_DRAIN_MAX_MS 500
 
-    while (udata->reader_running) {
+struct pw_pal_lag {
+    uint64_t start_ns;  /* start of the window */
+    uint32_t min;       /* the least that was queued since then, in bytes */
+};
+
+/*
+ * queued: bytes in the ring; n: bytes of one PAL write.  Returns how many bytes
+ * of the oldest data to drop, normally none.
+ */
+static uint32_t pw_pal_writer_lag(struct pw_pal_io *w, struct pw_pal_lag *lag,
+        uint32_t queued, uint32_t n, uint64_t now_ns)
+{
+    const uint32_t fs = w->frame_size;
+    const uint64_t chunk_ns = (uint64_t)(w->chunk / fs) * 1000000000ull / w->rate;
+    const uint64_t window_ns = SPA_MAX((uint64_t)PW_PAL_IO_LAG_WINDOW_MS * 1000000ull, 2 * chunk_ns);
+    uint32_t skip = 0, limit;
+
+    if (lag->start_ns == 0) {
+        lag->start_ns = now_ns;
+        lag->min = queued;
+        return 0;
+    }
+    if (queued < lag->min)
+        lag->min = queued;
+    if (now_ns - lag->start_ns < window_ns)
+        return 0;
+
+    limit = SPA_MAX(PW_PAL_IO_LAG_WRITES * n,
+            (uint32_t)((uint64_t)w->rate * PW_PAL_IO_LAG_MIN_MS / 1000) * fs);
+    if (lag->min > limit) {
+        skip = lag->min - n;
+        skip -= skip % fs;
+        pw_log_warn("playback writer: %u ms of audio stayed queued for %u ms (the DSP did not take "
+                    "data, or its clock is slower than the graph's), dropped the oldest %u ms",
+                    (uint32_t)((uint64_t)(lag->min / fs) * 1000 / w->rate),
+                    (uint32_t)(window_ns / 1000000ull),
+                    (uint32_t)((uint64_t)(skip / fs) * 1000 / w->rate));
+        w->trimmed++;
+    }
+    lag->start_ns = now_ns;
+    lag->min = queued - skip;
+    return skip;
+}
+
+/* one blocking write to PAL; a short write is continued, a failed one marks the stream failed */
+static int pw_pal_writer_write(struct pw_pal_io *w, const uint8_t *data, uint32_t n,
+        uint64_t *last_warn_ns)
+{
+    uint32_t off = 0;
+    int empty = 0;
+
+    while (off < n) {
+        struct pal_buffer pal_buf;
+        uint64_t t0, t1;
+        int rc;
+
         memset(&pal_buf, 0, sizeof(pal_buf));
-        pal_buf.buffer = tmp;
-        pal_buf.size   = buf_size;
+        pal_buf.buffer = (void *)(data + off);
+        pal_buf.size = n - off;
+        t0 = pw_pal_now_ns();
+        rc = pal_stream_write(w->handle, &pal_buf);
+        t1 = pw_pal_now_ns();
 
-        int rc = pal_stream_read(udata->stream_handle, &pal_buf);
         if (rc < 0) {
-            pw_log_error("reader thread: pal_stream_read error %d", rc);
-            /* brief sleep to avoid busy-loop on persistent error */
-            usleep(5000);
+            pw_log_error("pal_stream_write failed: %d", rc);
+            w->failed = true;
+            return rc;
+        }
+        if (rc == 0) {
+            /* PAL took nothing: give it a moment, but not for ever */
+            if (++empty > 1000) {
+                pw_log_error("pal_stream_write takes no data");
+                w->failed = true;
+                return -EIO;
+            }
+            usleep(1000);
             continue;
         }
-
-        uint32_t got = (pal_buf.size > 0) ? pal_buf.size : buf_size;
-        if (pal_buf.size == 0)
-            memset(tmp, 0, got); /* fill silence if PAL returned nothing */
-
-        pthread_mutex_lock(&udata->ring_mutex);
-        /* write into ring buffer; drop oldest data if full */
-        uint32_t used = (udata->ring_write - udata->ring_read) &
-                        (udata->ring_size - 1);
-        uint32_t free_space = udata->ring_size - used - 1;
-        if (got > free_space) {
-            /* advance read pointer to make room (drop oldest) */
-            udata->ring_read += (got - free_space);
-        }
-        uint32_t w = udata->ring_write & (udata->ring_size - 1);
-        uint32_t tail = udata->ring_size - w;
-        if (got <= tail) {
-            memcpy(udata->ring_buf + w, tmp, got);
-        } else {
-            memcpy(udata->ring_buf + w, tmp, tail);
-            memcpy(udata->ring_buf, tmp + tail, got - tail);
-        }
-        udata->ring_write += got;
-        pthread_cond_signal(&udata->ring_cond);
-        pthread_mutex_unlock(&udata->ring_mutex);
+        empty = 0;
+        rc = SPA_MIN((uint32_t)rc, n - off);
+        pw_pal_io_account(w, "pal_stream_write", rc, t0, t1, last_warn_ns);
+        off += rc;
     }
+    return 0;
+}
 
+/*
+ * The writer was asked to stop: play what is queued, as PAL writes, instead of
+ * dropping it.  A rest shorter than one PAL write is filled up with silence, as
+ * the PulseAudio plugin's sink does for its last buffer.  This is bounded:
+ * a DSP that does not take the data must not hold the stream open.
+ */
+static void pw_pal_writer_flush(struct pw_pal_io *w, uint8_t *tmp, uint64_t *last_warn_ns)
+{
+    const uint32_t fs = w->frame_size;
+    const uint64_t deadline = pw_pal_now_ns() + (uint64_t)PW_PAL_IO_DRAIN_MAX_MS * 1000000ull;
+
+    for (;;) {
+        uint32_t ridx, n, take;
+        int32_t queued = spa_ringbuffer_get_read_index(&w->rb, &ridx);
+
+        if (queued < (int32_t)fs)
+            break;
+        if (pw_pal_now_ns() > deadline) {
+            pw_log_warn("playback writer: stopped after %d ms, %u ms of the queue was not played",
+                        PW_PAL_IO_DRAIN_MAX_MS,
+                        (uint32_t)((uint64_t)(queued / fs) * 1000 / w->rate));
+            break;
+        }
+        n = w->period ? w->period : SPA_MAX(w->chunk, fs);
+        take = SPA_MIN((uint32_t)queued - (uint32_t)queued % fs, n);
+        spa_ringbuffer_read_data(&w->rb, w->buf, w->size, ridx & (w->size - 1), tmp, take);
+        spa_ringbuffer_read_update(&w->rb, ridx + take);
+        if (w->period && take < n) {
+            memset(tmp + take, 0, n - take);
+            w->padded += n - take;
+            take = n;
+        }
+        if (pw_pal_writer_write(w, tmp, take, last_warn_ns) < 0)
+            break;
+        w->drained += take;
+    }
+}
+
+static void *pw_pal_writer_thread(void *arg)
+{
+    struct pw_pal_io *w = arg;
+    const uint32_t fs = w->frame_size;
+    struct pw_pal_lag lag = { 0, 0 };
+    uint64_t last_warn_ns = 0, t_start = pw_pal_now_ns();
+    bool first = true;
+    uint8_t *tmp;
+
+    pw_pal_io_thread_init("pal-writer");
+
+    tmp = malloc(w->size);
+    if (!tmp) {
+        pw_log_error("writer thread: malloc failed");
+        w->failed = true;
+        goto out;
+    }
+    pw_log_info("playback writer thread started, ring %u bytes (%u frames), PAL writes of %u bytes (%u frames, %u ms)",
+                w->size, w->size / fs, w->period, w->period / fs,
+                (uint32_t)((uint64_t)(w->period / fs) * 1000 / w->rate));
+
+    while (w->running) {
+        struct timespec ts;
+
+        /* woken by process() for every buffer; the timeout only bounds a missed stop */
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 100 * 1000 * 1000;
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec++;
+            ts.tv_nsec -= 1000000000L;
+        }
+        sem_timedwait(&w->sem, &ts);
+
+        while (w->running) {
+            uint32_t ridx, n, skip;
+            int32_t filled;
+
+            filled = spa_ringbuffer_get_read_index(&w->rb, &ridx);
+            if (filled < 0)
+                filled = 0;
+            /* what PAL gets in one write: the buffer size of the stream type, else what process() queued */
+            n = w->period ? w->period : SPA_MAX(w->chunk, fs);
+
+            skip = pw_pal_writer_lag(w, &lag, (uint32_t)filled, n, pw_pal_now_ns());
+            if (skip) {
+                ridx += skip;
+                spa_ringbuffer_read_update(&w->rb, ridx);
+                filled -= skip;
+            }
+
+            if (w->period) {
+                /* a short rest waits in the ring for the next buffer of the graph */
+                if ((uint32_t)filled < n)
+                    break;
+            } else {
+                n = SPA_MIN((uint32_t)filled, n);
+                n -= n % fs;
+                if (n == 0)
+                    break;
+            }
+            spa_ringbuffer_read_data(&w->rb, w->buf, w->size, ridx & (w->size - 1), tmp, n);
+            spa_ringbuffer_read_update(&w->rb, ridx + n);
+
+            if (pw_pal_writer_write(w, tmp, n, &last_warn_ns) < 0)
+                goto out;
+            if (first) {
+                /* the start of the audio in PAL: the cold-start measurements read this line */
+                first = false;
+                pw_log_info("playback writer: first PAL write of %u bytes done %u ms after the thread started",
+                            n, (uint32_t)((pw_pal_now_ns() - t_start) / 1000000ull));
+            }
+        }
+    }
+    /* asked to stop: nothing more is queued by now, play what is */
+    pw_pal_writer_flush(w, tmp, &last_warn_ns);
+out:
     free(tmp);
-    pw_log_info("reader thread exited");
+    pw_log_info("playback writer thread exited");
+    __sync_synchronize();
+    w->exited = true;
     return NULL;
 }
 
+/*
+ * Capture reader thread: reads from PAL one period at a time and queues what
+ * it got for process().  pal_stream_read() returns the number of bytes it
+ * read, which can be fewer than the buffer holds.
+ */
+static void *pw_pal_reader_thread(void *arg)
+{
+    struct pw_pal_io *w = arg;
+    const uint32_t fs = w->frame_size;
+    uint64_t last_warn_ns = 0, last_err_ns = 0, t_start = pw_pal_now_ns();
+    bool first = true;
+    uint8_t *tmp;
+
+    pw_pal_io_thread_init("pal-reader");
+
+    tmp = calloc(1, w->chunk);
+    if (!tmp) {
+        pw_log_error("reader thread: malloc failed");
+        w->failed = true;
+        goto out;
+    }
+    pw_log_info("capture reader thread started, ring %u bytes, %u bytes per read", w->size, w->chunk);
+
+    while (w->running) {
+        struct pal_buffer pal_buf;
+        uint64_t t0, t1;
+        uint32_t widx, n;
+        int32_t filled;
+        int rc;
+
+        memset(&pal_buf, 0, sizeof(pal_buf));
+        pal_buf.buffer = tmp;
+        pal_buf.size = w->chunk;
+        t0 = pw_pal_now_ns();
+        rc = pal_stream_read(w->handle, &pal_buf);
+        t1 = pw_pal_now_ns();
+
+        if (rc < 0) {
+            w->errors++;
+            if (t1 - last_err_ns > 1000000000ull) {
+                last_err_ns = t1;
+                pw_log_error("pal_stream_read failed: %d (%u failed so far)", rc, w->errors);
+            }
+            /* do not spin on a stream that keeps failing; process() gives silence meanwhile */
+            usleep(5000);
+            continue;
+        }
+        n = SPA_MIN((uint32_t)rc, w->chunk);
+        n -= n % fs;
+        if (n == 0) {
+            usleep(1000);
+            continue;
+        }
+        pw_pal_io_account(w, "pal_stream_read", n, t0, t1, &last_warn_ns);
+        if (first) {
+            /* the first audio from PAL: the cold-start measurements read this line */
+            first = false;
+            pw_log_info("capture reader: first PAL read of %u bytes done %u ms after the thread started",
+                        n, (uint32_t)((t1 - t_start) / 1000000ull));
+        }
+
+        filled = spa_ringbuffer_get_write_index(&w->rb, &widx);
+        if (filled < 0 || (uint32_t)filled > w->size || n > w->size - (uint32_t)filled) {
+            /* process() does not take the data: it is not running */
+            if ((w->dropped++ & 0xff) == 0)
+                pw_log_warn("capture ring is full, a read of %u bytes dropped (%u so far)", n, w->dropped);
+            continue;
+        }
+        spa_ringbuffer_write_data(&w->rb, w->buf, w->size, widx & (w->size - 1), tmp, n);
+        spa_ringbuffer_write_update(&w->rb, widx + n);
+    }
+out:
+    free(tmp);
+    pw_log_info("capture reader thread exited");
+    __sync_synchronize();
+    w->exited = true;
+    return NULL;
+}
+
+/* caller holds stream_lock, the PAL stream is open, frame_size is set */
+static int pw_pal_io_start(struct pw_userdata *udata)
+{
+    struct pw_pal_io *w;
+    const struct pal_media_config *mc;
+    bool capture = !udata->isplayback;
+    uint64_t want;
+    uint32_t sz = 1;
+
+    if (udata->io != NULL)
+        return 0;
+    if (udata->stream_handle == NULL)
+        return -ENODEV;     /* closed again since pal_stream_open() */
+    if (udata->frame_size == 0 || udata->stream_attributes == NULL)
+        return -EINVAL;
+    if (capture && (udata->source_buf_size == 0 || udata->source_buf_size % udata->frame_size))
+        return -EINVAL;
+    if (capture)
+        want = (uint64_t)PW_PAL_IO_CAPTURE_READS * udata->source_buf_size;
+    else
+        want = (uint64_t)PW_PAL_IO_RING_FRAMES * udata->frame_size;
+    while (sz < want && sz < (1u << 30))
+        sz <<= 1;
+    w = calloc(1, sizeof(*w));
+    if (w == NULL)
+        return -ENOMEM;
+    w->buf = calloc(1, sz);
+    if (w->buf == NULL) {
+        free(w);
+        return -ENOMEM;
+    }
+    mc = capture ? &udata->stream_attributes->in_media_config :
+                   &udata->stream_attributes->out_media_config;
+    w->size = sz;
+    w->handle = udata->stream_handle;
+    w->capture = capture;
+    w->frame_size = udata->frame_size;
+    w->rate = mc->sample_rate ? mc->sample_rate : 48000;
+    if (capture)
+        w->chunk = udata->source_buf_size;
+    else if (udata->sink_buf_size >= udata->frame_size && udata->sink_buf_size <= sz / 8)
+        w->period = udata->sink_buf_size - udata->sink_buf_size % udata->frame_size;
+    spa_ringbuffer_init(&w->rb);
+    sem_init(&w->sem, 0, 0);
+    w->running = true;
+    __sync_synchronize();
+    if (pthread_create(&w->thread, NULL, capture ? pw_pal_reader_thread : pw_pal_writer_thread, w) != 0) {
+        sem_destroy(&w->sem);
+        free(w->buf);
+        free(w);
+        pw_log_error("could not create the %s thread", capture ? "capture reader" : "playback writer");
+        return -EAGAIN;
+    }
+    __atomic_store_n(&udata->io, w, __ATOMIC_RELEASE);
+    return 0;
+}
+
+/* the thread has returned or is about to: join it, report, free */
+static void pw_pal_io_reap(struct pw_pal_io *w)
+{
+    pthread_join(w->thread, NULL);
+    if (w->capture)
+        pw_log_info("capture reader stopped: %" PRIu64 " bytes read, %u read(s) dropped "
+                    "(ring full), %u trimmed after a stall, %u read error(s), %u slow read(s), "
+                    "longest read %u ms",
+                    w->bytes, w->dropped, w->trimmed, w->errors, w->slow,
+                    (uint32_t)(w->max_ns / 1000000ull));
+    else
+        pw_log_info("playback writer stopped: %" PRIu64 " bytes written (%" PRIu64 " of them at the stop, "
+                    "%u bytes of silence to round up the last write), %u buffer(s) dropped (ring full), "
+                    "%u lag trim(s), %u slow write(s), longest write %u ms",
+                    w->bytes, w->drained, w->padded, w->dropped, w->trimmed, w->slow,
+                    (uint32_t)(w->max_ns / 1000000ull));
+    sem_destroy(&w->sem);
+    free(w->buf);
+    free(w);
+}
+
+/*
+ * Ask the thread to stop and wait a short while for it.  It is normally inside
+ * a PAL call that returns within one period.  Returns true when it was joined
+ * and freed.  Returns false when it is still inside pal_stream_write() or
+ * pal_stream_read() (a DSP that does not take or give data): the caller must
+ * then not wait any longer on the main loop and hands the thread to
+ * pw_pal_close_in_background().
+ */
+static bool pw_pal_io_stop(struct pw_pal_io *w)
+{
+    int i;
+
+    w->running = false;
+    __sync_synchronize();
+    sem_post(&w->sem);
+    for (i = 0; i < PW_PAL_IO_STOP_WAIT_MS / 2 && !w->exited; i++)
+        usleep(2000);
+    if (!w->exited)
+        return false;
+    pw_pal_io_reap(w);
+    return true;
+}
+
+/* PAL streams that are being stopped and closed by a closer thread */
+static int pw_pal_pending_closers;
+
+struct pw_pal_closer_arg {
+    struct pw_pal_io *io;
+    pal_stream_handle_t  *handle;
+};
+
+static void *pw_pal_closer_thread(void *arg)
+{
+    struct pw_pal_closer_arg *c = arg;
+    int rc;
+
+    /* the PAL call in flight returns when the DSP lets go of it; PAL cannot stop the stream before */
+    pw_pal_io_reap(c->io);
+    rc = pal_stream_stop(c->handle);
+    if (rc)
+        pw_log_error("pal_stream_stop failed for %p error %d", c->handle, rc);
+    rc = pal_stream_close(c->handle);
+    if (rc)
+        pw_log_error("could not close sink handle %p, error %d", c->handle, rc);
+    pw_log_info("PAL stream %p closed in the background", c->handle);
+    free(c);
+    __atomic_sub_fetch(&pw_pal_pending_closers, 1, __ATOMIC_SEQ_CST);
+    return NULL;
+}
+
+/* the thread of a stream is stuck inside a PAL call: close the stream behind its back */
+static int pw_pal_close_in_background(struct pw_pal_io *w, pal_stream_handle_t *handle)
+{
+    struct pw_pal_closer_arg *c = calloc(1, sizeof(*c));
+    pthread_t t;
+
+    if (c == NULL)
+        return -ENOMEM;     /* the stream and its thread stay allocated: nothing better to do */
+    c->io = w;
+    c->handle = handle;
+    __atomic_add_fetch(&pw_pal_pending_closers, 1, __ATOMIC_SEQ_CST);
+    if (pthread_create(&t, NULL, pw_pal_closer_thread, c) != 0) {
+        __atomic_sub_fetch(&pw_pal_pending_closers, 1, __ATOMIC_SEQ_CST);
+        free(c);
+        return -EAGAIN;
+    }
+    pthread_detach(t);
+    pw_log_warn("%s is still inside %s: PAL stream %p is closed in the background",
+                w->capture ? "capture reader" : "playback writer",
+                w->capture ? "pal_stream_read()" : "pal_stream_write()", handle);
+    return 0;
+}
+
+/* before pal_deinit() and before the module is unloaded: no closer thread may still run */
+void pw_pal_wait_for_closers(void)
+{
+    int i;
+
+    for (i = 0; i < PW_PAL_CLOSER_WAIT_MS / 10 &&
+                __atomic_load_n(&pw_pal_pending_closers, __ATOMIC_SEQ_CST) > 0; i++)
+        usleep(10000);
+    if (__atomic_load_n(&pw_pal_pending_closers, __ATOMIC_SEQ_CST) > 0)
+        pw_log_error("a PAL stream is still closing after %d ms", PW_PAL_CLOSER_WAIT_MS);
+}
+
+/* process(): hand a buffer to the writer thread; false when the ring has no room */
+static bool pw_pal_writer_push(struct pw_pal_io *w, const void *data, uint32_t size)
+{
+    uint32_t widx;
+    int32_t filled = spa_ringbuffer_get_write_index(&w->rb, &widx);
+
+    if (filled < 0 || (uint32_t)filled > w->size || size > w->size - (uint32_t)filled) {
+        if ((w->dropped++ & 0xff) == 0)
+            pw_log_warn("playback writer ring is full, buffer dropped (%u so far)", w->dropped);
+        return false;
+    }
+    spa_ringbuffer_write_data(&w->rb, w->buf, w->size, widx & (w->size - 1), data, size);
+    spa_ringbuffer_write_update(&w->rb, widx + size);
+    w->chunk = size;
+    sem_post(&w->sem);
+    return true;
+}
+
+enum { PW_PAL_WQ_OK, PW_PAL_WQ_FULL, PW_PAL_WQ_NONE, PW_PAL_WQ_FAILED };
+
+/*
+ * process(): queue a buffer.  The writer may be closed and freed by the main
+ * loop at any time, so the pointer is only used between the two counter
+ * updates, and close_pal_stream() waits for the counter to drop to zero after
+ * it has taken the pointer away.  What happens in between is a copy.
+ */
+static int pw_pal_writer_queue(struct pw_userdata *udata, const void *data, uint32_t size)
+{
+    struct pw_pal_io *w;
+    int res;
+
+    __atomic_add_fetch(&udata->io_users, 1, __ATOMIC_SEQ_CST);
+    w = __atomic_load_n(&udata->io, __ATOMIC_SEQ_CST);
+    if (w == NULL)
+        res = PW_PAL_WQ_NONE;
+    else if (w->failed)
+        res = PW_PAL_WQ_FAILED;
+    else if (pw_pal_writer_push(w, data, size))
+        res = PW_PAL_WQ_OK;
+    else
+        res = PW_PAL_WQ_FULL;
+    __atomic_sub_fetch(&udata->io_users, 1, __ATOMIC_SEQ_CST);
+    return res;
+}
+
+/*
+ * process() of a source: take up to size bytes the reader thread has queued;
+ * returns how many there were.  The reader may be closed and freed by the main
+ * loop at any time, so this is guarded as pw_pal_writer_queue() is.
+ *
+ * The reader queues a period at a time, and process() takes about as much
+ * each cycle.  A backlog of several periods means process() did not run for a
+ * while; playing it would keep the stream late for good, so the old part is
+ * dropped and the newest couple of periods are kept, as the writer does.
+ */
+static uint32_t pw_pal_reader_pop(struct pw_userdata *udata, void *data, uint32_t size)
+{
+    struct pw_pal_io *w;
+    uint32_t n = 0;
+
+    __atomic_add_fetch(&udata->io_users, 1, __ATOMIC_SEQ_CST);
+    w = __atomic_load_n(&udata->io, __ATOMIC_SEQ_CST);
+    if (w != NULL) {
+        const uint32_t fs = w->frame_size;
+        uint32_t ridx, hi, keep;
+        int32_t filled = spa_ringbuffer_get_read_index(&w->rb, &ridx);
+
+        hi = SPA_MIN(4 * w->chunk, w->size / 2);
+        keep = SPA_MIN(2 * w->chunk, w->size / 4);
+        if (filled > (int32_t)hi) {
+            uint32_t skip = (uint32_t)filled - keep;
+
+            skip -= skip % fs;
+            if ((w->trimmed++ & 0xff) == 0)
+                pw_log_warn("capture: %u ms of audio was queued, dropped %u ms (%u times)",
+                            (uint32_t)((uint64_t)filled / fs * 1000 / w->rate),
+                            (uint32_t)((uint64_t)skip / fs * 1000 / w->rate), w->trimmed);
+            ridx += skip;
+            spa_ringbuffer_read_update(&w->rb, ridx);
+            filled -= skip;
+        }
+        if (filled > 0) {
+            n = SPA_MIN((uint32_t)filled, size);
+            n -= n % fs;
+            spa_ringbuffer_read_data(&w->rb, w->buf, w->size, ridx & (w->size - 1), data, n);
+            spa_ringbuffer_read_update(&w->rb, ridx + n);
+        }
+    }
+    __atomic_sub_fetch(&udata->io_users, 1, __ATOMIC_SEQ_CST);
+    return n;
+}
 
 static int close_pal_stream(struct pw_userdata *udata);
 static void pw_pal_fill_device(struct pw_userdata *udata, uint32_t i, pal_device_id_t id);
@@ -533,6 +1152,7 @@ static void *pw_pal_starter_thread(void *arg)
     struct pw_userdata *udata = a->udata;
     pal_device_id_t reset_ids[MAX_DEVICES];
     uint32_t reset_n = 0;
+    uint64_t t_start;
     bool current;
     int rc;
 
@@ -545,7 +1165,11 @@ static void *pw_pal_starter_thread(void *arg)
     }
 
     pw_log_info("starter thread: calling pal_stream_start");
+    t_start = pw_pal_now_ns();
     rc = pal_stream_start(a->handle);
+    if (rc == 0)
+        pw_log_info("starter thread: pal_stream_start returned after %u ms",
+                    (uint32_t)((pw_pal_now_ns() - t_start) / 1000000ull));
     if (rc == 0)
         rc = pw_pal_set_aac_decoder_config(udata);
     if (rc != 0) {
@@ -586,6 +1210,15 @@ static void *pw_pal_starter_thread(void *arg)
     /* volume set must happen after stream is started */
     __sync_synchronize();
     udata->stream_ready = true;
+    {
+        const uint32_t lost = __atomic_exchange_n(&udata->start_dropped, 0, __ATOMIC_RELAXED);
+        const uint32_t rate = udata->stream_attributes ?
+                udata->stream_attributes->out_media_config.sample_rate : 0;
+
+        if (lost && rate)
+            pw_log_info("playback: %u ms of audio arrived while PAL was starting and was not played",
+                        (uint32_t)((uint64_t)lost * 1000 / rate));
+    }
     pthread_mutex_unlock(&udata->stream_lock);
 
     if (reset_n)
@@ -1675,14 +2308,30 @@ static int close_pal_stream(struct pw_userdata *udata)
             __sync_synchronize();
             pw_log_info("playback: stop requested while starter thread running");
         }
-        if (!udata->isplayback && udata->reader_running) {
-            udata->reader_running = false;
-            pthread_join(udata->reader_thread, NULL);
-            free(udata->ring_buf);
-            udata->ring_buf = NULL;
-            pthread_mutex_destroy(&udata->ring_mutex);
-            pthread_cond_destroy(&udata->ring_cond);
-            pw_log_info("capture reader thread stopped");
+        /*
+         * No PAL write or read may be in flight when the PAL stream is stopped
+         * and closed.  If the thread is stuck in one, the stop and close wait
+         * for it in a background thread instead of on the main loop.
+         */
+        if (udata->io) {
+            struct pw_pal_io *w = udata->io;
+
+            __atomic_store_n(&udata->io, NULL, __ATOMIC_SEQ_CST);
+            /* a process() that took the pointer before is only copying a buffer */
+            while (__atomic_load_n(&udata->io_users, __ATOMIC_SEQ_CST) > 0)
+                usleep(100);
+            if (!pw_pal_io_stop(w)) {
+                rc = pw_pal_close_in_background(w, udata->stream_handle);
+                if (rc == 0) {
+                    udata->stream_handle = NULL;
+                    udata->switch_pending = false;
+                    pthread_mutex_unlock(&udata->stream_lock);
+                    return 0;
+                }
+                /* no thread: wait here */
+                pw_log_error("could not close the stream in the background (%d), waiting", rc);
+                pw_pal_io_reap(w);
+            }
         }
         rc = pal_stream_stop(udata->stream_handle);
         if (rc) {
@@ -2012,6 +2661,7 @@ static void pw_pal_stream_start(struct pw_userdata *udata)
     }
     /* a volume set from now on waits for pal_stream_start() to return */
     udata->stream_ready = false;
+    __atomic_store_n(&udata->start_dropped, 0, __ATOMIC_RELAXED);
     if (udata->isplayback)
         udata->stop_requested = false;
     pthread_mutex_unlock(&udata->stream_lock);
@@ -2039,11 +2689,15 @@ static void pw_pal_stream_start(struct pw_userdata *udata)
     }
     if (!udata->isplayback) {
         /* capture: start synchronously then launch reader thread */
+        uint64_t t_start = pw_pal_now_ns();
+
         rc = pal_stream_start(udata->stream_handle);
         if (rc) {
             pw_log_error("pal_stream_start failed, error %d\n", rc);
             goto cleanup;
         }
+        pw_log_info("capture: pal_stream_start returned after %u ms",
+                (uint32_t)((pw_pal_now_ns() - t_start) / 1000000ull));
         /*
          * Same as the starter thread of a playback stream: a volume saved
          * while the node was idle is sent now, and a volume set from here on
@@ -2055,6 +2709,18 @@ static void pw_pal_stream_start(struct pw_userdata *udata)
         udata->stream_ready = true;
         pthread_mutex_unlock(&udata->stream_lock);
     } else {
+        /*
+         * PCM playback: the writer thread does the blocking pal_stream_write()
+         * calls.  It idles until process() queues data, which it does only
+         * once the stream is ready.
+         */
+        if (!udata->is_offload) {
+            pthread_mutex_lock(&udata->stream_lock);
+            rc = pw_pal_io_start(udata);
+            pthread_mutex_unlock(&udata->stream_lock);
+            if (rc)
+                goto cleanup;
+        }
         /* playback: start asynchronously so RT thread is never blocked.
          * process() will send silence until stream_ready becomes true. */
         udata->stream_ready   = false;
@@ -2081,25 +2747,12 @@ static void pw_pal_stream_start(struct pw_userdata *udata)
     }
 
     if (!udata->isplayback) {
-        /* allocate ring buffer: 8x PAL buffer size, rounded to power-of-two */
-        uint32_t ring_sz = udata->source_buf_size * 8;
-        /* round up to next power of two */
-        ring_sz--;
-        ring_sz |= ring_sz >> 1;
-        ring_sz |= ring_sz >> 2;
-        ring_sz |= ring_sz >> 4;
-        ring_sz |= ring_sz >> 8;
-        ring_sz |= ring_sz >> 16;
-        ring_sz++;
-        udata->ring_buf   = calloc(1, ring_sz);
-        udata->ring_size  = ring_sz;
-        udata->ring_write = 0;
-        udata->ring_read  = 0;
-        pthread_mutex_init(&udata->ring_mutex, NULL);
-        pthread_cond_init(&udata->ring_cond, NULL);
-        udata->reader_running = true;
-        pthread_create(&udata->reader_thread, NULL, pw_pal_reader_thread, udata);
-        pw_log_info("capture reader thread launched, ring_size=%u", ring_sz);
+        /* capture: the reader thread does the blocking pal_stream_read() calls */
+        pthread_mutex_lock(&udata->stream_lock);
+        rc = pw_pal_io_start(udata);
+        pthread_mutex_unlock(&udata->stream_lock);
+        if (rc)
+            goto cleanup;
     }
     if (!udata->is_offload)
         udata->pal_ready = true;
@@ -2167,10 +2820,26 @@ static void pw_pal_process_stream(void *d)
         size = SPA_MIN(bd->chunk->size, bd->maxsize - offs);
         data = SPA_PTROFF(bd->data, offs, void);
 
+        /*
+         * A cycle carries as many frames as the graph asks of the stream, in
+         * the stream's rate.  The first buffer of a stream is the exception:
+         * it is silence that spans the whole link buffer (8192 frames) while
+         * the graph cycles at 1024, and writing it to PAL would put 170 ms of
+         * silence in front of the first real audio.
+         */
+        if (!udata->is_offload && udata->frame_size > 0) {
+            struct pw_time tm;
+
+            pw_stream_get_time_n(udata->stream, &tm, sizeof(tm));
+            if (tm.size > 0 && size / udata->frame_size > tm.size)
+                size = tm.size * udata->frame_size;
+        }
 
         /* wait until pal_stream_start has returned in the starter thread */
         if (!udata->stream_ready) {
-            /* stream not ready yet - drop this buffer silently */
+            /* stream not ready yet: this audio has nowhere to go, count it */
+            if (!udata->is_offload && udata->frame_size > 0)
+                __atomic_add_fetch(&udata->start_dropped, size / udata->frame_size, __ATOMIC_RELAXED);
             pw_stream_queue_buffer(udata->stream, buf);
             return;
         }
@@ -2179,10 +2848,31 @@ static void pw_pal_process_stream(void *d)
         pal_buf.size = size;
 
         if (udata->stream_handle == NULL && size > 0 &&
-            udata->format.media_type == SPA_MEDIA_TYPE_audio)
+            udata->format.media_type == SPA_MEDIA_TYPE_audio) {
             pw_pal_stream_start(udata);
+            if (!udata->is_offload && !udata->stream_ready) {
+                /* the starter thread is inside pal_stream_start(): nothing to write to yet */
+                if (udata->frame_size > 0)
+                    __atomic_add_fetch(&udata->start_dropped, size / udata->frame_size, __ATOMIC_RELAXED);
+                pw_stream_queue_buffer(udata->stream, buf);
+                return;
+            }
+        }
 
-        if (udata->stream_handle && size > 0) {
+        if (udata->stream_handle && size > 0 && !udata->is_offload) {
+            /* PCM: queue it for the writer thread, which does the blocking PAL write */
+            size -= size % udata->frame_size;
+            if (size > 0) {
+                int res = pw_pal_writer_queue(udata, data, size);
+
+                if (res == PW_PAL_WQ_OK) {
+                    buf->size = size / udata->frame_size;
+                } else if (res == PW_PAL_WQ_FAILED) {
+                    /* the PAL write failed: close the stream, the next buffer opens it again */
+                    close_pal_stream(udata);
+                }
+            }
+        } else if (udata->stream_handle && size > 0) {
             if (udata->is_offload && !udata->pal_ready) {
                 if (!udata->pal_wait_logged) {
                     pw_log_info("PAL compressed stream has no write-ready callback yet; attempting initial write");
@@ -2209,26 +2899,12 @@ static void pw_pal_process_stream(void *d)
         }
     } else {
         uint32_t quantum_size = buf->requested ? buf->requested * udata->frame_size : bd->maxsize;
-        uint32_t avail, to_copy;
+        uint32_t to_copy;
 
         data = bd->data;
 
-        /* Copy from ring buffer filled by the reader thread (non-blocking) */
-        pthread_mutex_lock(&udata->ring_mutex);
-        avail = (udata->ring_write - udata->ring_read) & (udata->ring_size - 1);
-        to_copy = SPA_MIN(avail, quantum_size);
-        if (to_copy > 0) {
-            uint32_t r = udata->ring_read & (udata->ring_size - 1);
-            uint32_t tail = udata->ring_size - r;
-            if (to_copy <= tail) {
-                memcpy(data, udata->ring_buf + r, to_copy);
-            } else {
-                memcpy(data, udata->ring_buf + r, tail);
-                memcpy((uint8_t *)data + tail, udata->ring_buf, to_copy - tail);
-            }
-            udata->ring_read += to_copy;
-        }
-        pthread_mutex_unlock(&udata->ring_mutex);
+        /* what the reader thread has read from PAL; nothing here waits for PAL */
+        to_copy = pw_pal_reader_pop(udata, data, quantum_size);
 
         if (to_copy < quantum_size)
             memset((uint8_t *)data + to_copy, 0, quantum_size - to_copy);
@@ -2622,6 +3298,11 @@ static void pw_pal_userdata_destroy(struct pw_userdata *udata)
     pw_pal_card_unbind_node(udata->card_binding);
     udata->card_binding = NULL;
     close_pal_stream(udata);
+    /*
+     * A stream that was stuck in a write is closed by a background thread; PAL
+     * callbacks of it may still carry this node's pointer until it is closed.
+     */
+    pw_pal_wait_for_closers();
     if (udata->sva_cfg.model_data) {
         free(udata->sva_cfg.model_data);
         udata->sva_cfg.model_data = NULL;
@@ -2675,8 +3356,10 @@ static void pw_pal_userdata_destroy(struct pw_userdata *udata)
      * variable of PAL waits for them for ever: PipeWire then never finishes
      * stopping and systemd has to kill it.
      */
-    if (udata->pal_inited)
+    if (udata->pal_inited) {
+        pw_pal_wait_for_closers();
         pal_deinit();
+    }
     free(udata);
 }
 
@@ -2812,6 +3495,37 @@ static size_t pw_stream_get_buffer_size(struct pw_userdata *udata, struct pal_me
 
         return (length/udata->frame_size) * udata->frame_size;
 }
+/*
+ * The PulseAudio plugin gives a sink a fixed latency of one buffer of its
+ * type (pa_sink_set_fixed_latency()): 5 ms for low latency, 20 ms for deep
+ * buffer.  What PipeWire has for it is node.latency, which the graph follows:
+ * it cycles at the smallest latency of its active nodes.  A node.latency that
+ * is configured stays as it is.
+ */
+static void pw_pal_set_default_latency(struct pw_userdata *udata)
+{
+    uint32_t ms;
+    char lat[32];
+
+    if (!udata->isplayback || udata->is_sva || udata->is_offload)
+        return;
+    if (pw_properties_get(udata->stream_props, PW_KEY_NODE_LATENCY) != NULL)
+        return;
+
+    switch (udata->stream_type) {
+    case PAL_STREAM_LOW_LATENCY:
+        ms = PW_LOW_LATENCY_BUFFER_DURATION_MS;
+        break;
+    case PAL_STREAM_DEEP_BUFFER:
+        ms = PW_DEEP_BUFFER_BUFFER_DURATION_MS;
+        break;
+    default:
+        return;
+    }
+    snprintf(lat, sizeof(lat), "%u/%u", PW_DEFAULT_SAMPLE_RATE / 1000 * ms, PW_DEFAULT_SAMPLE_RATE);
+    pw_properties_set(udata->stream_props, PW_KEY_NODE_LATENCY, lat);
+}
+
 static void pw_pal_fill_device(struct pw_userdata *udata, uint32_t i, pal_device_id_t id)
 {
     struct pal_device *dev = &udata->pal_device[i];
@@ -3590,6 +4304,7 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
     pw_pal_set_props(udata, props, PW_KEY_NODE_DESCRIPTION);
     pw_pal_set_props(udata, props, PW_KEY_NODE_GROUP);
     pw_pal_set_props(udata, props, PW_KEY_NODE_LATENCY);
+    pw_pal_set_default_latency(udata);
     pw_pal_set_props(udata, props, PW_KEY_NODE_VIRTUAL);
     pw_pal_set_props(udata, props, PW_KEY_MEDIA_CLASS);
 

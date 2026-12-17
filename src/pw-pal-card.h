@@ -65,6 +65,9 @@ struct pw_pal_card_binding *pw_pal_card_bind_node(const char *name,
 
 void pw_pal_card_unbind_node(struct pw_pal_card_binding *binding);
 
+/* pw-pal-plugin.c: wait for PAL streams that are closing in the background, before pal_deinit() */
+void pw_pal_wait_for_closers(void);
+
 /*
  * The node runs on other PAL devices than the card asked for, because a
  * switch that was deferred until the stream had started has failed.  Safe to
