@@ -202,14 +202,15 @@ that were on it to the best remaining route, each on its own.
 
 ### Threads and locking
 
-* Each node has a `stream_lock` that serialises open, close, `set_device` and
-  volume. It is not held across `pal_stream_start()`.
+* Each node has a `stream_lock` that serialises open, close, the bookkeeping
+  of `set_device` and volume. It is not held across `pal_stream_start()` or
+  `pal_stream_set_device()`.
 * A route change that arrives while the stream is still starting (the start
-  runs in a detached thread) is recorded and applied as soon as the start has
-  finished.
-* `pal_stream_set_device()` can briefly block `pal_stream_write()` in PAL's
-  own stream mutex. A playback buffer may take longer once, at the moment of a
-  switch.
+  runs in a detached thread) is recorded and applied by that thread as soon as
+  the start has finished, before the stream is declared ready.
+* A route change on a started stream is carried out by a short-lived device
+  switcher thread, not on the main loop (see "Start, stop and device switch
+  while audio runs").
 * A jack event that arrives during a switch is handled in order on the main
   loop. Several quick events are coalesced by WirePlumber and the card ends in
   the state of the last one (tested with 20 plug/unplug pairs).
@@ -302,11 +303,15 @@ hands over.
   was starting and was not played`. On the stub the start takes a few
   milliseconds and the first audio frame is intact; on the target the start can
   take much longer, and that line says how much a client lost at its start.
-* Closing a stream waits up to 300 ms for the write in flight. If the DSP does
-  not return from it (PAL cannot stop a stream in the middle of a write), the
-  stop and the close of that stream are handed to a short-lived thread, so the
-  main loop goes on. PipeWire's own shutdown, and the removal of a node, wait
-  for such a thread (up to 20 s) before `pal_deinit()`.
+* Closing a stream does not wait on the main loop. The writer is asked to
+  stop, and a short-lived closer thread waits for it (it plays out what is
+  queued, at most 500 ms, and a write in flight returns when the DSP lets go
+  of it: PAL cannot stop a stream in the middle of a write), stops the PAL
+  stream and closes it. The node can open a new PAL stream at once. PipeWire's
+  own shutdown, and the removal of a node, wait for such a thread (up to 20 s)
+  before `pal_deinit()`. The closer logs how long each step took (`PAL stream
+  P closed in the background: I/O thread ended after N ms, pal_stream_stop
+  took N ms, pal_stream_close took N ms`).
 * On stop the log has a line `playback writer stopped: N bytes written (N of
   them at the stop, N bytes of silence to round up the last write), N
   buffer(s) dropped (ring full), N lag trim(s), N slow write(s), longest write
@@ -352,11 +357,10 @@ and the PAL call differ.
   periods. `process()` drops the old part and keeps the newest two chunks when
   more than four are queued, so a source does not stay late for ever after a
   stall ("dropped N ms" in the log).
-* Closing the stream waits up to 300 ms for the read in flight. If the DSP
-  does not return from it, the stop and the close are done by the same
-  short-lived thread as for a stuck write, so the main loop goes on. Before
-  this change a recorder stopped inside a stalled read blocked the main loop
-  until the read returned.
+* Closing the stream does not wait on the main loop: the stop and the close
+  are done by the same closer thread as for a playback stream, after the read
+  in flight has returned. Before this change a recorder stopped inside a
+  stalled read blocked the main loop until the read returned.
 * On stop the log has a line `capture reader stopped: N bytes read, N read(s)
   dropped (ring full), N trimmed after a stall, N read error(s), N slow
   read(s), longest read N ms`. The start is timed like the playback's:
@@ -369,6 +373,97 @@ data deliver. Capture of a stuck graph is silence until the read returns.
 The reader was only run against the stub; the behaviour of the real capture
 graphs of the target (including the headset source, whose `pal_stream_read()`
 fails on the target) has not been checked on hardware.
+
+### Start, stop and device switch while audio runs
+
+PAL takes one mutex per stream for `pal_stream_write()`, `pal_stream_read()`,
+`pal_stream_start()`, `pal_stream_stop()` and `pal_stream_set_device()`, and a
+read or a write keeps it for as long as it waits for the DSP. The calls wait
+for each other: a start or a device switch holds the I/O thread's next write or
+read up, and a write in flight holds the start, the stop and the switch up.
+None of that may reach the main loop or `process()`, and none of it may end the
+stream or lose audio that does not have to be lost.
+
+* **A start or a switch holds the I/O thread up.** The thread that makes the
+  call (the starter, the switcher) notes it in a small shared record, so the
+  I/O thread can tell "PAL was busy with the stream" from "the DSP does not
+  take data". The slow call is then logged with its cause (`pal_stream_write of
+  N bytes (N ms of audio) took N ms, N ms of it waiting for
+  pal_stream_set_device`) and counted apart in the stop line (`N waited for a
+  PAL start/stop/switch`). `process()` goes on queueing into the ring, which
+  holds 0.7 s at 48 kHz.
+* **A write or read that fails during such a call is tried again.** A PAL that
+  answers an I/O call with an error while it starts, stops or moves the stream
+  does not have a dead stream. The writer keeps the data and tries again every
+  2 ms for up to a second (`pal_stream_write failed: E while PAL is busy with
+  pal_stream_set_device, trying again`, then `pal_stream_write passed again
+  after N ms`); the reader logs the same at info level and goes on. A failure
+  with no control call running or just ended (200 ms) still ends the writer as
+  before, and the next buffer opens the stream again.
+* **The I/O thread gives way to a waiting call.** The mutex is not fair, and an
+  I/O thread that is back at it within microseconds can starve a switch that
+  waits for it (on the stub a switch waited 3.2 s for the end of the file).
+  While a control call is waiting, the I/O thread sleeps 1 ms after each of its
+  own calls, so the call gets in; the I/O call that follows waits for it.
+* **The switch is not made on the main loop.** `pw_pal_card_set_devices()` only
+  records the wanted devices and starts the device switcher, one thread per
+  stream at a time. The thread drops `stream_lock` around
+  `pal_stream_set_device()`, so a volume or another route is not held up by it,
+  and goes on until the stream runs on the devices that are wanted, so a second
+  route change that arrives during the first switch is applied right after it.
+  If PAL refuses a switch, the thread puts the wanted devices back to the ones
+  the stream runs on and tells the card to go back to that route, as for a
+  refusal during the start. The route change that started it has been answered
+  already at that point, so a refusal shows in the log and in the card's
+  `Route` a moment later, not in the reply of `wpctl set-route`.
+* **Closing never waits for PAL.** The stop and the close of every stream are
+  done by the background closer thread, whatever PAL is doing: a write or read
+  in flight, a start or a switch of a helper (which holds PAL's mutex, so the
+  stop waits for it there and not on the main loop), or only the time
+  `pal_stream_stop()` and `pal_stream_close()` take. A helper finds its stream
+  gone when its call returns and does nothing more.
+* **What is lost.** Audio that arrives while `pal_stream_start()` runs is not
+  played (logged as `N ms of audio arrived while PAL was starting and was not
+  played`). After a long switch the writer's lag rule drops the oldest of what
+  queued up, because that audio would stay late for good (`N ms of audio stayed
+  queued after a write waited N ms for pal_stream_set_device, dropped the
+  oldest N ms`); a capture stream gets silence for the time of the switch. A
+  switch or start that outlasts the ring (0.7 s) also drops buffers that do not
+  fit. A switch that is short enough for the queue to drain, under three
+  writes or 40 ms of standing queue, loses nothing.
+
+### Pause, resume and flush
+
+What reaches the plugin is the state of its `pw_stream`: `PAUSED` when no
+client is linked to the node (a client that corks its stream does the same:
+`pa_stream_cork()` in pipewire-pulse becomes `pw_stream_set_active(false)`),
+and `STREAMING` when one is. PipeWire sends no flush or drain command to a
+node it does not own: `pw_stream_flush()` goes to the node of the stream that
+is flushed (in pipewire-pulse that is the client's stream, which holds the
+client's buffer), so the plugin gets no flush event, and nothing that was
+already handed to the graph is taken back. What is left after a flush is the
+audio of one graph cycle, the plugin's ring (normally one or two writes) and
+what PAL holds.
+
+* `PAUSED` closes the PAL stream and `STREAMING` opens and starts a new one;
+  the plugin does not call `pal_stream_pause()`, `pal_stream_resume()`,
+  `pal_stream_flush()` or `pal_stream_drain()`. A pause plays out what the
+  writer has queued (normally under 40 ms, at most 500 ms), and the stop and
+  the close run in the closer thread, so the main loop is not held up by them
+  (a 600 ms `pal_stream_stop()` was a 645 ms stall of the main loop before).
+* The next `STREAMING` does not wait for the old stream to be closed; it opens
+  a second PAL stream while the first is still stopping.
+* A resume is a cold start of the PAL stream. The audio that arrives while
+  `pal_stream_start()` runs is not played (`N ms of audio arrived while PAL was
+  starting and was not played`), so after every uncork the client loses the
+  time of the PAL start: on the stub with a 150 ms start 150 to 170 ms of the
+  ramp is missing after the uncork, and nothing is repeated or played late.
+  The time of the PAL start is in `pal_stream_start returned after N ms`.
+* A compressed offload stream is closed the same way. Its PAL buffer is not
+  played out and no drain is requested, so a pause or the end of a track cuts
+  what PAL still holds. This was not tried, the stub has no compressed stream,
+  and it is the case where `pal_stream_pause()`, `pal_stream_resume()` and
+  `pal_stream_drain()` (as in the PulseAudio plugin) would matter.
 
 ## Volume and mute
 
@@ -588,7 +683,10 @@ Lines to look for (the system-wide service names differ on Yocto):
 | `jack 'J': error or hang-up on the input device` | the input device of the jack went away; the jack is taken as unplugged (`switches A -> 0`) and its routes become unavailable |
 | `X: pal_stream_open: stream type T, N device(s), first PAL device id P, R Hz, C channel(s), B bit (PAL format 0x..)` | **PAL stream type, device and format at open** (the format part is described in `pal-audio-format.md`) |
 | `X: pal_stream_set_device: N device(s), first id A -> B` | **PAL device change on a running stream** |
-| `pal_stream_set_device failed: E, staying on device A` | PAL refused; route unchanged |
+| `pal_stream_set_device failed: E, staying on device A` | PAL refused; route unchanged (the card is told to go back, `device D: stream stayed on route ...`) |
+| `pal_stream_write of N bytes (N ms of audio) took N ms, N ms of it waiting for <PAL call>` | the I/O thread was held up by a PAL start, stop or switch, not by the DSP |
+| `pal_stream_write failed: E while PAL is busy with <PAL call>, trying again` | a failed write while a control call runs; the data is kept |
+| `PAL stream P closed in the background: I/O thread ended after N ms, pal_stream_stop took N ms, pal_stream_close took N ms` | **the end of every PAL stream**: how long the writer or reader needed to end, and the two PAL calls took (a long first number is a write or read stuck in the DSP, or a start or a switch that was running) |
 | `keeping route 'R' on device ID D` (WirePlumber) | keep-route hook acted |
 | `sound card 'S': using the pal.targets entry 'K' with N supported PAL device(s)` | target entry chosen |
 | `route 'R' skipped: PAL device D is not supported on sound card 'S' (pal.targets entry 'K')` | route not published |
@@ -662,7 +760,7 @@ PAL device ids: 3 speaker, 4 wired headset, 9 aux digital (DP), 10 HDMI.
 | 58 | Capture nodes | `51-pal-no-dsp.conf` and again dsp mode; for `pal_source_mic_db` and `pal_source_mic_raw`: `wpctl get-volume`; idle `wpctl set-volume <node> 0.5`, record, then while recording `1.0`, `0.5`, `set-mute 1`, `set-mute 0`; stop, mute while idle, record; unmute, `1.0`, record (script `pw-ref/testrun/vol4.sh`) | the nodes read 1.00 (0.00 before) in both modes; no PAL call while idle; right after `pal_stream_start` 0.125 (the saved one); then 1.000, 0.125, 0.000 and 0.125 while running; 0.000 right after the start when muted while idle; nothing at the start for 1.0 and unmuted. mic_db has n=2 (stereo), mic_raw n=1 in dsp mode |
 | 59 | Two sinks at once | `pal_sink_ll` and `pal_sink_db` play 12 s at the same time (paced stub); `wpctl status` and `pw-metadata` every second | both writers log about 2.29 MB written, 0 dropped, 0 trimmed, 0 slow; the commands take 0.02 to 0.07 s |
 | 60 | Stalled DSP | as 59, one write of each stream blocks 6 s (the 100th) | the commands stay at 0.02 s while the stall lasts; the ring fills and drops 128 buffers (no more); after the stall the writer drops 597 ms of old data once and goes on |
-| 61 | Close inside a stalled write | as 60, the players are killed inside the stall | the first command after the kill waits 0.63 s (2 x 300 ms), then 0.02 s; "closed in the background" is logged; once the write returns the stub gets `pal_stream_stop` and `pal_stream_close` for both streams |
+| 61 | Close inside a stalled write | as 60, the players are killed inside the stall | the commands after the kill wait 0.02 to 0.04 s (0.63 s before the stop moved to the closer thread); "closed in the background" is logged with the time of the stuck write; once the write returns the stub gets `pal_stream_stop` and `pal_stream_close` for both streams |
 | 62 | Write fails | as 59, the 50th write of each stream fails | the writer logs the error and ends; the stream is closed and opened again about 40 ms later, audio goes on; each open has its close |
 | 63 | Ten start and stop cycles | one sink, 10 times start and kill, stub writes without pacing | ten writer starts and ten "stopped" lines, no error, `wpctl status` 0.03 to 0.05 s throughout |
 | 64 | Volume with the writer | tests 41 to 51 and 58 again (`vol3.sh`, `vol4.sh`) | the same PAL volume calls as before the writer thread |
@@ -670,9 +768,20 @@ PAL device ids: 3 speaker, 4 wired headset, 9 aux digital (DP), 10 HDMI.
 | 66 | Capture, two sources | `pal_source_mic_db` and `pal_source_mic_raw` record 10 s at the same time | both streams are clean as in 65 |
 | 67 | Short reads | the stub returns half a buffer on every second read | no gap and no stale bytes (236,313 stale pairs with the reader that ignored the return value) |
 | 68 | Stalled read | the 100th read blocks 6 s | the commands stay under 0.1 s; the 6 s show as one silence run; capture goes on with no gap in the counter |
-| 69 | Stop inside a stalled read | as 68, the recorder is killed inside the stall | the first command after the kill waits 0.32 s (the 300 ms bound; 2.16 s before), then 0.02 to 0.04 s; "closed in the background" is logged; the stub gets `pal_stream_stop` and `pal_stream_close` when the read returns |
+| 69 | Stop inside a stalled read | as 68, the recorder is killed inside the stall | the commands after the kill wait 0.02 s (0.32 s with the 300 ms bound, 2.16 s before that); "closed in the background" is logged with the time of the stuck read; the stub gets `pal_stream_stop` and `pal_stream_close` when the read returns |
 | 70 | Read fails | reads 50 to 59 fail | 10 errors in the stats line, the log has the first one and then one per second at most; capture goes on, the counter has no gap after the failures |
 | 71 | Ten start and stop cycles | one source, 10 times start and kill, stub reads without pacing | ten opens and ten closes, `wpctl status` 0.02 to 0.03 s throughout |
+| 72 | Client leaves during a slow start | `pal_stream_start` takes 1.5 s, `pw-cat` is killed after 0.7 s (`startstop-block.sh close-in-start`) | the main loop answers within 18 ms (probe every 50 ms; 783 ms before the change); the stop is "closed in the background" and reaches the stub when the start returns |
+| 73 | Route switch while playing | `pal_stream_set_device` takes 300 ms, headphones plugged while `pal_sink_ll` plays a ramp (`switch-play`) | the main loop answers within 15 ms (366 ms before); the write that waited is logged with its cause; one lag trim drops the 304 ms that queued meanwhile, the rest of the ramp has no gap |
+| 74 | Route switch while recording | as 73 on `pal_source_mic_db`, counter pattern (`switch-rec`) | the main loop answers within 25 ms; no gap in the counter; 320 ms of silence for the time of the switch, no read dropped |
+| 75 | I/O calls fail during the switch | as 73 with `PAL_STUB_SET_DEVICE_ERR=1` (write and read return -EIO while a switch is running) | the writer logs `trying again` once and `passed again after N ms`; the stream is not closed or opened again; the lag trim log names the switch |
+| 76 | PAL refuses the switch | as 73 with `PAL_STUB_FAIL_SET_DEVICE=4` | `staying on device 3`, the card logs `stream stayed on route 'speaker', not 'headphones'`; the stream plays on and the ramp has no gap |
+| 77 | Client leaves during a switch | switch takes 1.5 s, `pw-cat` stops 1 s after it began (`close-in-switch`) | the main loop answers within 23 ms (301 ms before the stop wait was skipped); the stream is closed in the background after the switch returns |
+| 78 | Two switches in a row | headphones plugged and removed 150 ms later during a 300 ms switch (`two-switches`) | two `set_device` calls, 3 -> 4 and 4 -> 3, the stream ends on the speaker; the main loop answers within 40 ms |
+| 79 | Route change during the start | `pal_stream_start` takes 1 s, headphones plugged 0.5 s after the client began (`switch-in-start`) | `set_device` is logged after `pal_stream_start returned`, before audio is written; the main loop is not held up |
+| 80 | Cork and uncork | `pw_stream_set_active(false)` for 2 s in the middle of a 6 s ramp, `PAL_STUB_START_MS=150` (`pause-resume.sh cork`) | the main loop answers within 28 ms; the stub gets open, start, stop, close twice; the ramp has one gap at the uncork (about the start time, 8192 frames), nothing repeated |
+| 81 | Five quick corks | 0.3 s corks, 1.2 s of play between (`cork-quick`) | the main loop answers within 41 ms; five opens and closes; five gaps of the start time each, nothing repeated |
+| 82 | Slow stop, quick uncork | `pal_stream_stop` takes 600 ms, uncork 0.3 s after the cork (`cork-slow`) | the main loop answers within 17 ms (645 ms before); the second stream is opened and started while the first one is still stopping; the log says `pal_stream_stop took 600 ms` |
 | 110 | A device with the jack's name that is not a jack | an input device `Headset Jack Decoy` without `EV_SW`, listed before the real `Headset Jack` (`jack-open.sh decoy`, regress step `jack-decoy`); headset plugged | the real jack is watched: `headphones` and `speaker+headphones` become available. Control `jack-open.sh decoy-ctl`: the same decoy that reports `EV_SW` is taken first and the real jack is never watched, `headphones` stay unavailable |
 | 111 | The input device of a jack goes away | DP0 plugged, then the last writer of its (read-only) FIFO closes, so poll reports POLLHUP (`jack-open.sh hup`, regress step `jack-hup`) | `jack 'DP0 Jack': error or hang-up`, `switches 0x2 -> 0x0`, `route 'dp': availability 2 -> 1`, devices 0 and 1 move to `speaker`, PAL gets `DEVICE_CONNECTION id=9 connected=0` |
 | 112 | A `pal.connection` route without a jack | the `dp` route without `jack` (`jack-open.sh noconn`, regress step `jack-noconn`) | `dp` is available at once, PAL gets `DEVICE_CONNECTION id=9 connected=1` when the card starts and `connected=0` when PipeWire stops |
@@ -689,6 +798,7 @@ same calls, in a different order only where independent streams were torn down.
 Those runs used no real PAL, real jacks, or DP and HDMI hardware.
 Tests 33 to 58 were run the same way, with a stub that logs `pal_stream_set_volume` (and the level of what `pal_stream_write` receives, so that a double volume would show). Tests 52 to 55 and 57 ran with `51-pal-no-dsp.conf` installed, 56 and the earlier ones without it, test 58 both ways. The no-dsp tests were run on WirePlumber 0.5.21. On the Yocto target (WirePlumber 0.5.19, PAL 2.2.1) the sink part of the volume change was run with the r4 package (a volume set while running, saved while idle and applied at the next start, mute, and `pactl`): the PAL volume lines were as expected and PAL refused nothing. The source volume (test 58) has only been run against the stub; it has not been tried on hardware, so it is not known whether the capture graphs of the target honour PAL's volume.
 Tests 65 to 71 were run with the same stub (`PAL_STUB_READ_PATTERN`, `PAL_STUB_READ_SHORT`, `PAL_STUB_READ_STALL_MS`, `PAL_STUB_READ_STALL_AT`, `PAL_STUB_READ_FAIL_AT`), the harness script `pw-ref/testrun/rd1.sh` and the checker `rdcheck.py`; tests 59 to 63 were repeated with the shared code and gave the same results as before. None of them has been run on hardware.
+Tests 72 to 79 were run with the stub extended to take one stream mutex for start, stop, set_device, write and read (`PAL_STUB_START_MS`, `PAL_STUB_STOP_MS`, `PAL_STUB_SET_DEVICE_MS`, `PAL_STUB_SET_DEVICE_ERR`, `PAL_STUB_FAIL_SET_DEVICE`) and the harness script `pw-ref/testrun/startstop-block.sh`, which probes the main loop every 50 ms; the ramp and the counter were checked with `nodata.py` and `rdcheck.py`. None of them has been run on hardware, where the time `pal_stream_set_device` takes is not known.
 Tests 59 to 64 were run with the stub in "paced" mode (`PAL_STUB_PACED`: a write lasts as long as its audio, like a DSP), with stalls (`PAL_STUB_WRITE_STALL_MS`, `PAL_STUB_WRITE_STALL_AT`) and failures (`PAL_STUB_WRITE_FAIL_AT`), `51-pal-no-dsp.conf` installed, the harness script `pw-ref/testrun/wr1.sh`. They have not been run on hardware.
 Tests 21 to 32 were run the same way. The sound card name came from the
 `card.sound-card` argument in every daemon test, because the development
