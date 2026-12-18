@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
   pull_request:
     types: [opened, synchronize, reopened, edited]
-    branches: [master]
+    branches: [master, ci-test]
     paths-ignore:
       - '.github/**'
 
