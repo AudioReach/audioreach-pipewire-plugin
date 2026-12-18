@@ -3,23 +3,13 @@
  */
 
 /*
- * PAL card: an in-process SPA device that publishes the PAL endpoints as
- * standard Profile/Route parameters.
- *
- *  - The card has a single profile.  Every PAL node (one per PAL stream type)
- *    is one logical device of that profile, identified by card.profile.device.
- *  - Every route is a port (Speaker, Headphones, HDMI, ...).  It lists the
- *    logical devices it can serve and the PAL device ids behind it.
- *  - Jack detection only changes the availability of a route.  Picking the
- *    route is up to the session manager (or any client calling
- *    set_param(Route)).  The card itself only moves a device away from a
- *    route that has just become unavailable.
- *  - Moving a device to another route calls back into the PAL node, which
- *    redirects the open PAL stream with pal_stream_set_device().  The
- *    PipeWire node and its links are not touched, so streams survive.
- *
- * All entry points run on the main loop; the PAL node serialises against its
- * own threads.
+ * PAL card: an in-process SPA device that publishes the PAL endpoints as Profile/Route
+ * parameters.  One profile; every PAL node is a logical device of it (card.profile.device).
+ * A route (Speaker, Headphones, HDMI, ...) lists the logical devices it serves and the PAL
+ * device ids behind it.  Jack detection only changes a route's availability; the session
+ * manager or a client picks the route, and the card moves a device only away from a route
+ * that became unavailable.  A route change calls the PAL node, which redirects the open
+ * stream with pal_stream_set_device().  Entry points run on the main loop.
  */
 
 #include <string.h>
@@ -492,11 +482,7 @@ static int parse_route(void *data, const char *val, int len)
 	for (i = 0; i < r->n_devices; i++)
 		card->devs[r->devices[i]].declared = true;
 
-	/*
-	 * Only the routes whose PAL devices this target supports are published.
-	 * The slot is cleared and left unused, so the route has no jack, no
-	 * logical device and no entry in EnumRoute.
-	 */
+	/* Only routes whose PAL devices the target supports are published; the slot is left unused. */
 	for (i = 0; i < r->n_pal; i++) {
 		if (!pw_pal_target_supports(&card->target, r->pal[i])) {
 			char num[16];
@@ -661,11 +647,8 @@ static struct spa_pod *build_profile(struct card *card, struct spa_pod_builder *
 	return spa_pod_builder_pop(b, &f[0]);
 }
 
-/*
- * EnumRoute describes a route; Route describes the one that is active for
- * 'device'.  The Route deliberately carries no props: the session manager
- * then keeps reading volume and mute from the node itself.
- */
+/* EnumRoute describes a route, Route the one active for 'device'.  Route carries no props,
+ * so the session manager keeps reading volume and mute from the node. */
 static struct spa_pod *build_route(struct card *card, struct spa_pod_builder *b,
 		uint32_t id, uint32_t index, uint32_t device)
 {
@@ -721,11 +704,8 @@ static struct spa_pod *build_route(struct card *card, struct spa_pod_builder *b,
 /* routing                                                            */
 /* ------------------------------------------------------------------ */
 
-/*
- * Make 'index' the active route of 'device'.  The PAL node is redirected
- * first; the card state only follows when that worked, so a failure leaves
- * both on the previous route.
- */
+/* Make 'index' the active route of 'device'.  The PAL node is redirected first; the card
+ * follows only if that worked, so a failure leaves both on the previous route. */
 static int device_set_route(struct card *card, uint32_t device, uint32_t index,
 		bool save, const struct spa_pod *props)
 {
@@ -756,12 +736,9 @@ static int device_set_route(struct card *card, uint32_t device, uint32_t index,
 	}
 	dev->save = save;
 
-	/*
-	 * pipewire-pulse sends volume and mute through the route when a card
-	 * exists.  Only a user change (save) is passed on: the session manager
-	 * also writes a default volume with save=false whenever it applies a
-	 * route and that must not override the volume of a running stream.
-	 */
+	/* pipewire-pulse sends volume and mute through the route.  Only a user change (save) is
+	 * passed on: the session manager also writes a default with save=false when it applies a
+	 * route, and that must not override a running stream's volume. */
 	if (props && save && dev->binding && dev->binding->ops->set_props)
 		dev->binding->ops->set_props(dev->binding->data, props);
 
@@ -773,25 +750,13 @@ static int device_set_route(struct card *card, uint32_t device, uint32_t index,
 }
 
 /*
- * A route that a user chose for one device is chosen for every other device
- * of the same direction that the route can serve: playing on the speaker
- * means every sink plays on the speaker, whichever node was addressed.  A
- * device the route cannot serve (the compress sink has no DisplayPort, for
- * instance) stays where it is.
- *
- * It is done when the request moves the device it addresses, or when it asks
- * for the choice to be kept (save = true: pactl, the desktop mixers).  A
- * request that leaves its device where it is must not move the others: the
- * session manager names a route for every device after a jack event, and a
- * device that cannot use the route it just chose for the others (the
- * compress sink after DisplayPort was plugged) would otherwise drag them
- * back to its own.  wpctl set-route sends no save, so it only synchronises
- * when the node it names changes.
- *
- * The devices are moved one by one and each one is handled on its own: a PAL
- * failure leaves that device on its previous route, which is logged, and the
- * others still follow.  Volume and mute belong to the node that was
- * addressed and are not copied.
+ * A route chosen for one device is chosen for every other device of the same direction
+ * that can serve it.  Done when the request moves the device it addresses or asks to keep
+ * the choice (save = true: pactl, desktop mixers).  A request that leaves its device where
+ * it is must not move the others: after a jack event the session manager names a route
+ * for every device, and one that cannot use it would drag the rest back.  A PAL failure
+ * leaves that device on its previous route (logged); the others still follow.  Volume and
+ * mute stay with the addressed node.
  */
 static void card_follow_route(struct card *card, uint32_t origin, uint32_t index,
 		bool save)
@@ -833,11 +798,8 @@ static void route_set_available(struct card *card, uint32_t index, uint32_t avai
 	if (available != SPA_PARAM_AVAILABILITY_no)
 		route_notify_pal(r, true);
 
-	/*
-	 * An unavailable route must not stay active: move its devices to the
-	 * best remaining route.  A route that merely became available is only
-	 * announced; whether to use it is the session manager's decision.
-	 */
+	/* An unavailable route must not stay active: move its devices to the best remaining route.
+	 * A route that became available is only announced; the session manager decides. */
 	if (available == SPA_PARAM_AVAILABILITY_no) {
 		for (d = 0; d < MAX_DEVICES; d++) {
 			uint32_t alt;
@@ -934,12 +896,8 @@ static void on_jack_event(void *data, int fd, uint32_t mask)
 	if (mask & (SPA_IO_ERR | SPA_IO_HUP)) {
 		pw_log_error("jack '%s': error or hang-up on the input device", j->name);
 		jack_close(j);
-		/*
-		 * Nothing reports the plug state any more.  Keeping the last state
-		 * would keep routes available, and PAL told that their endpoint is
-		 * connected, on the word of a device that is gone: take the jack as
-		 * unplugged, so the nodes move to the best remaining route.
-		 */
+		/* Nothing reports the plug state any more: take the jack as unplugged so the nodes move to
+		 * the best remaining route. */
 		j->state = 0;
 		if (j->state != old) {
 			pw_log_info("jack '%s': switches 0x%x -> 0x%x", j->name, old, j->state);
@@ -998,11 +956,8 @@ int pw_pal_jack_open(const char *name)
 			pw_log_debug("open(%s) failed: %m", filepath);
 			continue;
 		}
-		/*
-		 * One byte is left out of the name's buffer: the kernel does not
-		 * terminate a name that does not fit, and devname must stay a
-		 * string for strstr().
-		 */
+		/* Leave one byte of the name buffer: the kernel does not terminate a name that does not
+		 * fit, and devname must stay a string for strstr(). */
 		if (ioctl(fd, EVIOCGNAME(sizeof(devname) - 1), devname) < 0 ||
 		    ioctl(fd, EVIOCGBIT(0, sizeof(evbits)), evbits) < 0) {
 			pw_log_debug("%s: cannot read the name or the event types: %m", filepath);
@@ -1010,11 +965,8 @@ int pw_pal_jack_open(const char *name)
 			continue;
 		}
 
-		/*
-		 * The name only has to contain the keyword, but a jack reports its
-		 * plug state as switch events: a device that cannot report them is
-		 * not the jack, and taking it would end the search for the right one.
-		 */
+		/* The name only has to contain the keyword, but a jack reports plug state as switch events:
+		 * a device that cannot is not the jack, and taking it would end the search. */
 		if (strstr(devname, name) != NULL && (evbits[EV_SW / 8] & (1 << (EV_SW % 8)))) {
 			closedir(d);
 			return fd;
@@ -1240,10 +1192,7 @@ static const struct spa_device_methods card_methods = {
 /* lifecycle                                                          */
 /* ------------------------------------------------------------------ */
 
-/*
- * pw_context_destroy() destroys the devices of a context before its modules,
- * so by the time card_destroy() runs the device may be gone already.
- */
+/* pw_context_destroy() destroys devices before modules, so the device may be gone by now. */
 static void card_device_destroy(void *data)
 {
 	struct card *card = data;
@@ -1392,12 +1341,8 @@ int pw_pal_card_module_init(struct pw_impl_module *module,
 				res = -EINVAL;
 				goto error;
 			}
-			/*
-			 * Nothing wrong with the configuration: this target has none
-			 * of the devices.  The card stays, empty, so the nodes bound
-			 * to it find that out and are not created.  Failing here
-			 * would stop PipeWire, because the module is not optional.
-			 */
+			/* Not a configuration error: this target has none of the devices.  The card stays, empty,
+			 * so the bound nodes are not created; failing would stop PipeWire (the module is not optional). */
 			pw_log_warn("card '%s': sound card '%s' supports none of the routes",
 					name, card->target.sound_card);
 		}
@@ -1406,15 +1351,9 @@ int pw_pal_card_module_init(struct pw_impl_module *module,
 	/* Read the jacks now so the initial availability is right. */
 	spa_list_for_each(j, &card->jacks, link) {
 		if (jack_start(j) < 0) {
-			/*
-			 * No input device reports this jack, so its state is
-			 * unknown.  A route that only uses the jack to see the
-			 * plug is then taken as always there: a board can have the
-			 * connector and no detection for it, and the route would
-			 * stay unavailable forever.  A route that tells PAL about
-			 * the connection needs the plug event, so it stays
-			 * unavailable.
-			 */
+			/* No input device reports this jack.  A route that uses the jack only to see the plug is
+			 * taken as always there; one that tells PAL about the connection needs the plug event and
+			 * stays unavailable. */
 			pw_log_warn("jack '%s' not found: no plug detection for it", j->name);
 			for (i = 0; i < card->n_routes; i++) {
 				struct route *r = &card->routes[i];
@@ -1443,11 +1382,8 @@ int pw_pal_card_module_init(struct pw_impl_module *module,
 		}
 	}
 
-	/*
-	 * A route without a jack is always there and nothing will ever report
-	 * it later, so PAL has to hear about it now.  Only a route with
-	 * pal.connection does anything here.
-	 */
+	/* A route without a jack is always there and nothing reports it later, so PAL hears of it
+	 * now.  Only a route with pal.connection does anything here. */
 	for (i = 0; i < card->n_routes; i++) {
 		struct route *r = &card->routes[i];
 
@@ -1519,11 +1455,8 @@ error:
 			jack_close(tmp);
 			free(tmp);
 		}
-		/*
-		 * The routes that PAL was told are connected go back, as
-		 * card_destroy() does: this card is not going to exist.  A route
-		 * that was never announced is skipped by route_notify_pal().
-		 */
+		/* The routes PAL was told are connected go back, as card_destroy() does; one that was never
+		 * announced is skipped by route_notify_pal(). */
 		for (k = 0; k < card->n_routes; k++)
 			route_notify_pal(&card->routes[k], false);
 	}

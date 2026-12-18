@@ -2,10 +2,8 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-/*
- * Supported PAL devices per target, chosen by the ALSA sound card name the
- * way PAL chooses its own per-target files.  See pw-pal-target.h.
- */
+/* Supported PAL devices per target, chosen by the ALSA sound card name as PAL does for its
+ * per-target files.  See pw-pal-target.h. */
 
 #include <errno.h>
 #include <limits.h>
@@ -79,12 +77,8 @@ int pw_pal_target_read_sound_card(const char *asound_dir, char *name, size_t siz
 	if ((f = fopen(path, "re")) == NULL)
 		return -errno;
 
-	/*
-	 * " 0 [id             ]: driver - Short Name"
-	 * "                      Long Name"
-	 * The second line of each card is skipped because it does not start
-	 * with a card number followed by '['.
-	 */
+	/* Lines look like " 0 [id             ]: driver - Short Name"; the second line of each card
+	 * does not start with a card number and '[' and is skipped. */
 	while (fgets(line, sizeof(line), f) != NULL) {
 		char *p = line, *end, *n;
 		long idx;
@@ -175,11 +169,8 @@ static int parse_devices(const char *val, int len, struct pw_pal_target *t)
 		pal_device_id_t id;
 
 		if (pw_pal_device_from_string(v, l, &id) < 0) {
-			/*
-			 * Not a device the card has routes for.  A list copied
-			 * from PAL's XML has many of those, so this is not an
-			 * error.  A typo shows up as a skipped route.
-			 */
+			/* Not a device the card has routes for; a list copied from PAL's XML has many, so it is no
+			 * error (a typo shows up as a skipped route). */
 			pw_log_debug("device %.*s is not used by any route of the card",
 					l, v);
 			continue;
