@@ -10,6 +10,12 @@ pipewire-plugin: This module integrates with the Pipewire core to load the PAL c
 
 To be available soon.
 
+## Continuous integration:
+
+A pull request that needs a change from another AudioReach repository can name it in its description
+(`Depends-on: AudioReach/audioreach-pal#153`) and the pre-merge build will build that pull request first.
+See [ci/DEPENDS_ON.md](ci/DEPENDS_ON.md).
+
 ## License:
 
 AudioReach Pipewire Plugin is licensed under the BSD-3-Clause. Check out the [LICENSE](LICENSE) for more details.
