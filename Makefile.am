@@ -5,7 +5,8 @@ EXTRA_DIST = $(pkgconfig_DATA) \
 	     configs/pal-compress-offload-sink.conf configs/60-disable-alsa.conf \
 	     configs/wireplumber/50-pal-keep-route.conf configs/wireplumber/pal-keep-route.lua \
 	     configs/wireplumber/51-pal-no-dsp.conf \
-	     docs/pal-card.md docs/pal-audio-format.md
+	     docs/pal-card.md docs/pal-audio-format.md docs/pal-kpi.md \
+	     tools/pal-kpi-report.py tools/pal-kpi-run.sh
 
 AM_CFLAGS = -Wno-unused-parameter -Wno-unused-result
 
