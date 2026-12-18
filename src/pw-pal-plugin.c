@@ -191,6 +191,9 @@ struct pw_userdata {
     size_t source_buf_count;
     size_t sink_buf_size;
     size_t sink_buf_count;
+    /* IO_Buffers area of a capture node's port (NULL without a link); see
+     * pw_pal_capture_reset_io(). */
+    struct spa_io_buffers *buf_io;
     bool pal_ready;
     bool pal_wait_logged;
 
@@ -1767,6 +1770,7 @@ static void pw_pal_destroy_stream(void *d)
 
     spa_hook_remove(&udata->stream_listener);
     udata->stream = NULL;
+    udata->buf_io = NULL;
     /* pw_stream_new() owns stream_props: forget them or they are freed twice. */
     udata->stream_props = NULL;
 }
@@ -3586,10 +3590,47 @@ static void pw_pal_change_stream_param(void *data, uint32_t id, const struct spa
     }
 }
 
+/*
+ * A capture node must not start a link with a buffer id left in its IO area.  When a link
+ * goes away the stream clears the id only if the area says HAVE_DATA, so a consumer that
+ * just returned its last buffer leaves NEED_DATA and the id behind; the next link returns
+ * that stale id and a buffer is queued twice (every (buffers + 1)th block of a recording
+ * repeats).  Cleared when the area is handed over and when the buffers arrive; main loop.
+ */
+static void pw_pal_capture_reset_io(struct pw_userdata *udata)
+{
+    struct spa_io_buffers *io = udata->buf_io;
+
+    if (!udata->isplayback && io != NULL &&
+        io->status != SPA_STATUS_HAVE_DATA && io->buffer_id != SPA_ID_INVALID) {
+        pw_log_debug("%s: dropped stale buffer id %u from the io area",
+                udata->stream_props ? pw_properties_get(udata->stream_props, PW_KEY_NODE_NAME) : "",
+                io->buffer_id);
+        io->buffer_id = SPA_ID_INVALID;
+    }
+}
+
+static void pw_pal_stream_io_changed(void *data, uint32_t id, void *area, uint32_t size)
+{
+    struct pw_userdata *udata = data;
+
+    if (id != SPA_IO_Buffers)
+        return;
+    udata->buf_io = (area != NULL && size >= sizeof(struct spa_io_buffers)) ? area : NULL;
+    pw_pal_capture_reset_io(udata);
+}
+
+static void pw_pal_stream_add_buffer(void *data, struct pw_buffer *buffer)
+{
+    pw_pal_capture_reset_io(data);
+}
+
 static const struct pw_stream_events pw_pal_stream_events = {
     PW_VERSION_STREAM_EVENTS,
     .destroy = pw_pal_destroy_stream,
     .state_changed = pw_pal_change_stream_state,
+    .io_changed = pw_pal_stream_io_changed,
+    .add_buffer = pw_pal_stream_add_buffer,
     .process = pw_pal_process_stream,
     .param_changed = pw_pal_change_stream_param,
     .command = pw_pal_stream_command

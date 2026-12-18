@@ -355,6 +355,21 @@ same background close. Only the direction of the ring and the PAL call differ.
   stalled read blocked the main loop until the read returned.
 * The PAL start of a source runs on the main loop, before the thread is created
   (`pw_pal_stream_start()`), after the wait for closers on the same device.
+* A capture node also clears a stale buffer id from its `SPA_IO_Buffers` area
+  (`pw_pal_capture_reset_io()`, called when PipeWire hands the node its io area
+  and its buffers). When a link goes away PipeWire's stream clears the id of
+  the buffer the consumer returned last only if the area says `HAVE_DATA`; a
+  consumer that has just returned its last buffer leaves `NEED_DATA` and a
+  valid id, and the next link's first cycle returns that buffer a second time.
+  The buffer is then in the stream's free queue twice, `process()` is given it
+  twice in a row, and every (buffers + 1)th block of the recording (every 5th
+  with the plugin's 4 buffers) is a copy of the block before it, the real block
+  being lost: a recording sounds robotic. It depends on the state the previous
+  consumer left, so the first recording after a PipeWire start is clean and the
+  repeats start with the second one. The plugin only reads and clears the
+  area through the public `io_changed` and `add_buffer` stream events; a
+  playback node is not touched. The line `X: dropped stale buffer id N from the
+  io area` is logged at debug level (`PIPEWIRE_DEBUG=4`) each time it acts.
 
 What it does not do: like the writer, it cannot make a DSP that delivers no data
 deliver. Capture of a stuck graph is silence until the read returns. On hardware
@@ -775,6 +790,7 @@ Lines to look for (the system-wide service names differ on Yocto):
 | `playback writer ring is full, buffer dropped (N so far)` / `capture ring is full, a read of N bytes dropped (N so far)` | `process()` or the reader found the ring full; the first drop and then every 256th is logged |
 | `pal_stream_write failed: E` | a write returned an error or no data; the writer ended and `process()` closes the stream, the next buffer opens it again |
 | `pal_stream_read returned N` | a read failed or returned no data; the reader waits for the end of the next control call before it reads again |
+| `X: dropped stale buffer id N from the io area` (debug level, `PIPEWIRE_DEBUG=4`) | a capture node cleared the id of a buffer the previous consumer had already returned; without it a recording repeats every 5th block |
 | `<node>: PAL stream started` / `paused` / `resumed` | the end of the PAL start, pause or resume of a node; the time from `pal_stream_open` to `started` is the PAL start time |
 | `<node>: flushed` / `flushed (queue only)` / `drained` | a `Flush` or `Drain` node command was carried out; `(queue only)` is a low latency stream, where PAL has no flush |
 | `getSelectorValues: Instance: 2` (PAL's own log) | a stream was opened while another of its type and direction was still open; the plugin defers such an open until the close is done (see "Start, stop and device switch while audio runs"), so this line marks a case that was not covered |
