@@ -44,6 +44,7 @@
 #include <sys/prctl.h>
 #include "SoundTriggerUtils.h"
 #include "pw-pal-card.h"
+#include "pw-pal-kpi.h"
 
 
 #define LOG_TAG "pw-pal-plugin"
@@ -250,6 +251,12 @@ struct pw_userdata {
 
     /* this node holds one reference taken by pal_init(), to be given back with pal_deinit() */
     bool            pal_inited;
+
+    /* the KPI measurement (pw-pal-kpi.h): the start of the node's PAL stream up to the I/O thread, and PAL's events */
+    struct pw_pal_kpi_tl kpi_tl;
+    uint32_t        kpi_others, kpi_gseq;
+    int64_t         kpi_idle_ms;
+    uint32_t        kpi_pal_events;
 
     /*
      * The thread of a PCM node that makes the blocking PAL calls: the writer of a sink
@@ -522,6 +529,8 @@ struct pw_pal_io {
     uint32_t        drain_ack;
     int             refs;
     uint64_t        flushed;    /* bytes a Flush command dropped from the queue */
+    /* the KPI measurement of this stream, NULL when it is off */
+    struct pw_pal_kpi *kpi;
 };
 
 static inline bool pw_pal_io_running(const struct pw_pal_io *w)
@@ -591,6 +600,9 @@ static void pw_pal_io_thread_init(const char *name)
  * compressed offload stream, a capture stream that is not started yet): nothing is then held up by it.  The caller
  * holds a reference to w (pw_pal_io_get_locked()) until pw_pal_ctl_end().
  */
+static __thread const char *kpi_ctl_what;
+static __thread uint64_t kpi_ctl_t0;
+
 static void pw_pal_ctl_begin(struct pw_pal_io *w, const char *what)
 {
     struct pw_pal_ctl *c;
@@ -598,6 +610,8 @@ static void pw_pal_ctl_begin(struct pw_pal_io *w, const char *what)
 
     if (w == NULL)
         return;
+    kpi_ctl_what = what;
+    kpi_ctl_t0 = now;
     c = &w->ctl;
     __atomic_store_n(&c->what, what, __ATOMIC_RELAXED);
     if (__atomic_fetch_add(&c->active, 1, __ATOMIC_SEQ_CST) == 0 &&
@@ -605,14 +619,17 @@ static void pw_pal_ctl_begin(struct pw_pal_io *w, const char *what)
         __atomic_store_n(&c->begin_ns, now, __ATOMIC_RELAXED);
 }
 
-static void pw_pal_ctl_end(struct pw_pal_io *w)
+static void pw_pal_ctl_end(struct pw_pal_io *w, int rc)
 {
     struct pw_pal_ctl *c;
+    const uint64_t now = pw_pal_now_ns();
 
     if (w == NULL)
         return;
     c = &w->ctl;
-    __atomic_store_n(&c->end_ns, pw_pal_now_ns(), __ATOMIC_RELAXED);
+    if (w->kpi != NULL)
+        pw_pal_kpi_api(w->kpi->node, w->kpi->sess, kpi_ctl_what, kpi_ctl_t0, now, rc);
+    __atomic_store_n(&c->end_ns, now, __ATOMIC_RELAXED);
     __atomic_sub_fetch(&c->active, 1, __ATOMIC_SEQ_CST);
 }
 
@@ -700,6 +717,34 @@ static void pw_pal_io_account(struct pw_pal_io *w, const char *call, uint32_t n,
     }
 }
 
+/* the counters the I/O thread keeps for itself, for the KPI summary */
+static const char *pw_pal_node_name(const struct pw_userdata *udata);
+
+static void pw_pal_kpi_ioc_of(const struct pw_pal_io *w, struct pw_pal_kpi_ioc *c)
+{
+    c->bytes = w->bytes;
+    c->max_ns = w->max_ns;
+    c->dropped = w->dropped;
+    c->trimmed = w->trimmed;
+    c->errors = w->errors;
+    c->slow = w->slow;
+    c->retried = w->retried;
+    c->held_up = w->held_up;
+    c->padded = w->padded;
+    c->drained = w->drained;
+}
+
+/* the I/O thread: the periodic KPI summary, when it is due */
+static void pw_pal_io_kpi_tick(struct pw_pal_io *w)
+{
+    struct pw_pal_kpi_ioc c;
+
+    if (w->kpi == NULL)
+        return;
+    pw_pal_kpi_ioc_of(w, &c);
+    pw_pal_kpi_tick(w->kpi, &c, pw_pal_kpi_now());
+}
+
 /*
  * A sink's queue is empty most of the time.  What stays queued for a whole window
  * is a lag (the DSP stopped taking data, or its clock is slower than the graph's),
@@ -771,7 +816,7 @@ static uint32_t pw_pal_writer_lag(struct pw_pal_io *w, struct pw_pal_lag *lag,
 
 /* one blocking write to PAL; a short write is continued, a failed one marks the stream failed */
 static int pw_pal_writer_write(struct pw_pal_io *w, const uint8_t *data, uint32_t n,
-        uint64_t *last_warn_ns)
+        uint64_t *last_warn_ns, uint64_t first_q)
 {
     uint32_t off = 0;
     int empty = 0;
@@ -836,6 +881,10 @@ static int pw_pal_writer_write(struct pw_pal_io *w, const uint8_t *data, uint32_
         }
         rc = SPA_MIN((uint32_t)rc, n - off);
         pw_pal_io_account(w, "pal_stream_write", rc, t0, t1, last_warn_ns);
+        if (w->kpi) {
+            /* the wait of the first byte in the ring counts for the first call of a buffer only */
+            pw_pal_kpi_io_call(w->kpi, t0, t1, rc, off == 0 ? first_q : 0);
+        }
         off += rc;
         pw_pal_io_yield_to_ctl(w);
     }
@@ -877,7 +926,7 @@ static void pw_pal_writer_flush(struct pw_pal_io *w, uint8_t *tmp, uint64_t *las
             w->padded += n - take;
             take = n;
         }
-        if (pw_pal_writer_write(w, tmp, take, last_warn_ns) < 0)
+        if (pw_pal_writer_write(w, tmp, take, last_warn_ns, 0) < 0)
             break;
         w->drained += take;
     }
@@ -915,6 +964,7 @@ static void *pw_pal_writer_thread(void *arg)
             ts.tv_nsec -= 1000000000L;
         }
         sem_timedwait(&w->sem, &ts);
+        pw_pal_io_kpi_tick(w);
 
         while (pw_pal_io_running(w)) {
             uint32_t ridx, n, skip;
@@ -931,6 +981,8 @@ static void *pw_pal_writer_thread(void *arg)
             if (__atomic_load_n(&w->hold, __ATOMIC_SEQ_CST)) {
                 /* what is queued when it goes on is not a lag: a new window starts then */
                 lag.start_ns = 0;
+                if (w->kpi)
+                    w->kpi->t_prev_end = 0;     /* the rest is not a gap of the writer */
                 __atomic_store_n(&w->parked, true, __ATOMIC_SEQ_CST);
                 break;
             }
@@ -971,7 +1023,9 @@ static void *pw_pal_writer_thread(void *arg)
             spa_ringbuffer_read_data(&w->rb, w->buf, w->size, ridx & (w->size - 1), tmp, n);
             spa_ringbuffer_read_update(&w->rb, ridx + n);
 
-            if (pw_pal_writer_write(w, tmp, n, &last_warn_ns) < 0)
+            /* when process() queued the first byte of this write */
+            if (pw_pal_writer_write(w, tmp, n, &last_warn_ns,
+                                    w->kpi ? pw_pal_kpi_tsq_when(&w->kpi->tsq, ridx) : 0) < 0)
                 goto out;
             if (first) {
                 /* the start of the audio in PAL: the cold-start measurements read this line */
@@ -1061,6 +1115,10 @@ static void *pw_pal_reader_thread(void *arg)
             continue;
         }
         pw_pal_io_account(w, "pal_stream_read", n, t0, t1, &last_warn_ns);
+        if (w->kpi) {
+            pw_pal_kpi_io_call(w->kpi, t0, t1, n, 0);
+            pw_pal_io_kpi_tick(w);
+        }
         pw_pal_io_yield_to_ctl(w);
         if (first) {
             /* the first audio from PAL: the cold-start measurements read this line */
@@ -1075,6 +1133,12 @@ static void *pw_pal_reader_thread(void *arg)
             if ((w->dropped++ & 0xff) == 0)
                 pw_log_warn("capture ring is full, a read of %u bytes dropped (%u so far)", n, w->dropped);
             continue;
+        }
+        if (w->kpi) {
+            /* the audio is as old as the end of the read; process() asks for the time of what it takes */
+            pw_pal_kpi_tsq_push(&w->kpi->tsq, widx + n, t1);
+            if (pw_pal_kpi_get(&w->kpi->t_first_push) == 0)
+                __atomic_store_n(&w->kpi->t_first_push, t1, __ATOMIC_RELAXED);
         }
         spa_ringbuffer_write_data(&w->rb, w->buf, w->size, widx & (w->size - 1), tmp, n);
         spa_ringbuffer_write_update(&w->rb, widx + n);
@@ -1130,10 +1194,24 @@ static int pw_pal_io_start(struct pw_userdata *udata)
     spa_ringbuffer_init(&w->rb);
     sem_init(&w->sem, 0, 0);
     w->refs = 1;
+    if (pw_pal_kpi_on) {
+        w->kpi = calloc(1, sizeof(*w->kpi));
+        if (w->kpi == NULL)
+            pw_log_warn("%s: no memory for the KPI of this stream, it is not measured", pw_pal_node_name(udata));
+        else
+            pw_pal_kpi_session_begin(w->kpi, pw_pal_node_name(udata), capture, udata->open_gen, w->rate,
+                                     udata->frame_size, sz / udata->frame_size,
+                                     capture ? 0 : w->period / udata->frame_size,
+                                     capture ? udata->source_buf_size / udata->frame_size : 0,
+                                     capture ? udata->source_buf_size : udata->sink_buf_size,
+                                     capture ? udata->source_buf_count : udata->sink_buf_count,
+                                     &udata->kpi_tl, udata->kpi_others, udata->kpi_idle_ms, udata->kpi_gseq);
+    }
     __atomic_store_n(&w->running, true, __ATOMIC_SEQ_CST);
     __sync_synchronize();
     if (pthread_create(&w->thread, NULL, capture ? pw_pal_reader_thread : pw_pal_writer_thread, w) != 0) {
         sem_destroy(&w->sem);
+        free(w->kpi);
         free(w->buf);
         free(w);
         pw_log_error("could not create the %s thread", capture ? "capture reader" : "playback writer");
@@ -1152,6 +1230,7 @@ static void pw_pal_io_unref(struct pw_pal_io *w)
 {
     if (__atomic_sub_fetch(&w->refs, 1, __ATOMIC_SEQ_CST) == 0) {
         sem_destroy(&w->sem);
+        free(w->kpi);
         free(w->buf);
         free(w);
     }
@@ -1184,6 +1263,12 @@ static void pw_pal_io_reap(struct pw_pal_io *w)
                     "were retried), longest write %u ms",
                     w->bytes, w->drained, w->padded, w->dropped, w->trimmed, w->slow, w->held_up,
                     w->retried, (uint32_t)(w->max_ns / 1000000ull));
+    if (w->kpi != NULL) {
+        struct pw_pal_kpi_ioc c;
+
+        pw_pal_kpi_ioc_of(w, &c);
+        pw_pal_kpi_final(w->kpi, &c);
+    }
     pw_pal_io_unref(w);
 }
 
@@ -1225,6 +1310,8 @@ struct pw_pal_closer_arg {
     uint32_t              n_dev;
     uint32_t              type;                 /* PAL stream type and direction, see pw_pal_start_deferred() */
     uint32_t              dir;
+    char                  node[48];             /* for the KPI lines */
+    uint32_t              sess;
 };
 
 /*
@@ -1307,7 +1394,7 @@ static void *pw_pal_closer_thread(void *arg)
 {
     struct pw_pal_closer_arg *c = arg;
     uint64_t t0 = pw_pal_now_ns(), t1, t2, t3;
-    int rc;
+    int rc, rc_stop;
 
     /*
      * The PAL call in flight (the I/O thread's, or a start or device switch of
@@ -1317,7 +1404,7 @@ static void *pw_pal_closer_thread(void *arg)
     if (c->io)
         pw_pal_io_reap(c->io);
     t1 = pw_pal_now_ns();
-    rc = pal_stream_stop(c->handle);
+    rc = rc_stop = pal_stream_stop(c->handle);
     if (rc)
         pw_log_error("pal_stream_stop failed for %p error %d", c->handle, rc);
     t2 = pw_pal_now_ns();
@@ -1325,6 +1412,12 @@ static void *pw_pal_closer_thread(void *arg)
     if (rc)
         pw_log_error("could not close sink handle %p, error %d", c->handle, rc);
     t3 = pw_pal_now_ns();
+    if (pw_pal_kpi_on) {
+        pw_pal_kpi_api(c->node, c->sess, "io_thread_join", t0, t1, 0);
+        pw_pal_kpi_api(c->node, c->sess, "pal_stream_stop", t1, t2, rc_stop);
+        pw_pal_kpi_api(c->node, c->sess, "pal_stream_close", t2, t3, rc);
+        pw_pal_kpi_stream_closed();
+    }
     pw_log_info("PAL stream %p closed in the background: I/O thread ended after %u ms, "
                 "pal_stream_stop took %u ms, pal_stream_close took %u ms",
                 c->handle, (uint32_t)((t1 - t0) / 1000000ull),
@@ -1347,7 +1440,7 @@ static void *pw_pal_closer_thread(void *arg)
  */
 static int pw_pal_close_in_background(struct pw_pal_io *w, pal_stream_handle_t *handle,
                                       const pal_device_id_t *ids, uint32_t n,
-                                      uint32_t type, uint32_t dir)
+                                      uint32_t type, uint32_t dir, const char *node, uint32_t sess)
 {
     struct pw_pal_closer_arg *c = calloc(1, sizeof(*c));
     pthread_t t;
@@ -1360,6 +1453,8 @@ static int pw_pal_close_in_background(struct pw_pal_io *w, pal_stream_handle_t *
     memcpy(c->dev, ids, c->n_dev * sizeof(c->dev[0]));
     c->type = type;
     c->dir = dir;
+    snprintf(c->node, sizeof(c->node), "%s", node ? node : "-");
+    c->sess = sess;
     pthread_mutex_lock(&pw_pal_closers_lock);
     c->next = pw_pal_closers;
     pw_pal_closers = c;
@@ -1397,6 +1492,15 @@ static bool pw_pal_writer_push(struct pw_pal_io *w, const void *data, uint32_t s
         if ((w->dropped++ & 0xff) == 0)
             pw_log_warn("playback writer ring is full, buffer dropped (%u so far)", w->dropped);
         return false;
+    }
+    if (w->kpi) {
+        /* before the bytes are published: the writer asks for the time of a byte it can see */
+        const uint64_t now = pw_pal_kpi_now();
+
+        pw_pal_kpi_tsq_push(&w->kpi->tsq, widx + size, now);
+        pw_pal_kpi_hist_add(&w->kpi->fill, ((uint32_t)filled + size) / w->frame_size);
+        if (pw_pal_kpi_get(&w->kpi->t_first_push) == 0)
+            __atomic_store_n(&w->kpi->t_first_push, now, __ATOMIC_RELAXED);
     }
     spa_ringbuffer_write_data(&w->rb, w->buf, w->size, widx & (w->size - 1), data, size);
     spa_ringbuffer_write_update(&w->rb, widx + size);
@@ -1464,11 +1568,36 @@ static uint32_t pw_pal_reader_pop(struct pw_userdata *udata, void *data, uint32_
             spa_ringbuffer_read_update(&w->rb, ridx);
             filled -= skip;
         }
+        if (w->kpi)
+            pw_pal_kpi_hist_add(&w->kpi->fill, filled > 0 ? (uint32_t)filled / fs : 0);
         if (filled > 0) {
             n = SPA_MIN((uint32_t)filled, size);
             n -= n % fs;
             spa_ringbuffer_read_data(&w->rb, w->buf, w->size, ridx & (w->size - 1), data, n);
             spa_ringbuffer_read_update(&w->rb, ridx + n);
+        }
+        if (w->kpi) {
+            struct pw_pal_kpi *k = w->kpi;
+            const uint64_t now = pw_pal_kpi_now();
+
+            if (n > 0) {
+                /* how long ago PAL returned the newest sample that goes to the graph now */
+                const uint64_t t = pw_pal_kpi_tsq_when(&k->tsq, ridx + n - 1);
+
+                if (t != 0 && now >= t)
+                    pw_pal_kpi_hist_add(&k->age, now - t);
+                if (pw_pal_kpi_get(&k->t_first_deliver) == 0)
+                    __atomic_store_n(&k->t_first_deliver, now, __ATOMIC_RELAXED);
+            }
+            if (n < size && n == 0 && pw_pal_kpi_get(&k->t_first_deliver) == 0) {
+                /* before the first read of PAL has returned: the start of the stream, not an underrun */
+                pw_pal_kpi_inc(&k->cb_prefill, 1);
+                pw_pal_kpi_inc(&k->cb_prefill_frames, size / fs);
+            } else if (n < size) {
+                /* the graph got silence for the rest: an underrun of this source */
+                pw_pal_kpi_inc(&k->cb_short, 1);
+                pw_pal_kpi_inc(&k->cb_short_frames, (size - n) / fs);
+            }
         }
     }
     __atomic_sub_fetch(&udata->io_users, 1, __ATOMIC_SEQ_CST);
@@ -1492,6 +1621,7 @@ static bool pw_pal_devices_equal(const pal_device_id_t *a, uint32_t na,
  */
 static int pw_pal_apply_devices_locked(struct pw_userdata *udata)
 {
+    uint64_t t_k0;
     uint32_t i;
     int rc;
 
@@ -1503,8 +1633,12 @@ static int pw_pal_apply_devices_locked(struct pw_userdata *udata)
             udata->stream_props ? pw_properties_get(udata->stream_props, PW_KEY_NODE_NAME) : "",
             udata->no_of_devices, udata->active_device_id[0], udata->pal_device_id[0]);
 
+    t_k0 = pw_pal_now_ns();
     rc = pal_stream_set_device(udata->stream_handle, udata->no_of_devices,
             udata->pal_device);
+    if (pw_pal_kpi_on)
+        pw_pal_kpi_api(pw_pal_node_name(udata), udata->open_gen, "pal_stream_set_device", t_k0,
+                       pw_pal_now_ns(), rc);
     if (rc) {
         pw_log_error("pal_stream_set_device failed: %d, staying on device %u",
                 rc, udata->active_device_id[0]);
@@ -1681,7 +1815,7 @@ static int pw_pal_switch_devices_locked(const struct pw_pal_helper_arg *a, bool 
 
         pw_pal_ctl_begin(w, "pal_stream_set_device");
         rc = pal_stream_set_device(a->handle, n, devs);
-        pw_pal_ctl_end(w);
+        pw_pal_ctl_end(w, rc);
         if (w != NULL)
             pw_pal_io_unref(w);
 
@@ -1847,7 +1981,7 @@ static int pw_pal_pctl_pause_locked(const struct pw_pal_helper_arg *a, bool *gon
     } else {
         pw_pal_ctl_begin(w, "pal_stream_pause");
         rc = pal_stream_pause(a->handle);
-        pw_pal_ctl_end(w);
+        pw_pal_ctl_end(w, rc);
     }
 
     pthread_mutex_lock(&udata->stream_lock);
@@ -1885,7 +2019,7 @@ static int pw_pal_pctl_resume_locked(const struct pw_pal_helper_arg *a, bool *go
 
     pw_pal_ctl_begin(w, "pal_stream_resume");
     rc = pal_stream_resume(a->handle);
-    pw_pal_ctl_end(w);
+    pw_pal_ctl_end(w, rc);
 
     pthread_mutex_lock(&udata->stream_lock);
     if (w != NULL && (rc != 0 || !pw_pal_helper_current(a)))
@@ -1947,13 +2081,13 @@ static int pw_pal_pctl_flush_locked(const struct pw_pal_helper_arg *a, bool *gon
             if (!was_paused) {
                 pw_pal_ctl_begin(w, "pal_stream_pause");
                 rc = pal_stream_pause(a->handle);
-                pw_pal_ctl_end(w);
+                pw_pal_ctl_end(w, rc);
                 paused_here = rc == 0;
             }
             if (rc == 0) {
                 pw_pal_ctl_begin(w, "pal_stream_flush");
                 frc = pal_stream_flush(a->handle);
-                pw_pal_ctl_end(w);
+                pw_pal_ctl_end(w, frc);
             }
         }
     }
@@ -2024,7 +2158,7 @@ static int pw_pal_pctl_drain_locked(const struct pw_pal_helper_arg *a, bool *gon
     } else {
         pw_pal_ctl_begin(w, "pal_stream_drain");
         rc = pal_stream_drain(a->handle, PAL_DRAIN_PARTIAL);
-        pw_pal_ctl_end(w);
+        pw_pal_ctl_end(w, rc);
     }
 
     pthread_mutex_lock(&udata->stream_lock);
@@ -2233,7 +2367,7 @@ static void *pw_pal_starter_thread(void *arg)
     pal_device_id_t reset_ids[MAX_DEVICES];
     uint32_t reset_n = 0;
     struct pw_pal_io *io = NULL;
-    uint64_t t_start;
+    uint64_t t_start, t_end;
     bool current, gone;
     int rc;
 
@@ -2260,12 +2394,20 @@ static void *pw_pal_starter_thread(void *arg)
     t_start = pw_pal_now_ns();
     pw_pal_ctl_begin(io, "pal_stream_start");
     rc = pal_stream_start(a->handle);
-    pw_pal_ctl_end(io);
+    t_end = pw_pal_now_ns();
+    pw_pal_ctl_end(io, rc);
+    if (io != NULL && io->kpi != NULL) {
+        io->kpi->tl.start_b = t_start;
+        io->kpi->tl.start_e = t_end;
+    } else if (pw_pal_kpi_on) {
+        /* a stream without I/O thread (compressed offload): the call is all there is to see */
+        pw_pal_kpi_api(pw_pal_node_name(udata), a->gen, "pal_stream_start", t_start, t_end, rc);
+    }
     if (io != NULL)
         pw_pal_io_unref(io);
     if (rc == 0)
         pw_log_info("starter thread: pal_stream_start returned after %u ms",
-                    (uint32_t)((pw_pal_now_ns() - t_start) / 1000000ull));
+                    (uint32_t)((t_end - t_start) / 1000000ull));
     if (rc == 0)
         rc = pw_pal_set_aac_decoder_config(udata);
 
@@ -2424,6 +2566,14 @@ static int32_t pa_pal_out_cb(pal_stream_handle_t *stream_handle,
 
     udata->pal_ready = true;
     udata->pal_wait_logged = false;
+    if (pw_pal_kpi_on) {
+        /* PAL tells of WRITE_READY, DRAIN_READY, READ_DONE, ERROR ...: the PCM path does not wait for them */
+        const uint32_t n = __atomic_add_fetch(&udata->kpi_pal_events, 1, __ATOMIC_RELAXED);
+
+        if (n <= 32 || n % 1024 == 0)
+            pw_pal_kpi_log("evt node=%s n=%u event_id=0x%x size=%u t_ns=%" PRIu64, pw_pal_node_name(udata), n,
+                           event_id, event_size, pw_pal_kpi_now());
+    }
 
     return 0;
 }
@@ -3442,7 +3592,8 @@ static void pw_pal_forget_stream_locked(struct pw_userdata *udata)
 static int pw_pal_close_stream_locked(struct pw_userdata *udata)
 {
     struct pw_pal_io *w = NULL;
-    int rc = -1;
+    uint64_t t_k0, t_k1;
+    int rc = -1, rc_k;
 
     if (udata->stream_handle) {
         pw_log_debug("closing PAL stream handle=%p offload=%d",
@@ -3475,7 +3626,8 @@ static int pw_pal_close_stream_locked(struct pw_userdata *udata)
         rc = pw_pal_close_in_background(w, udata->stream_handle, udata->active_device_id,
                                         udata->active_no_of_devices,
                                         udata->stream_attributes->type,
-                                        udata->stream_attributes->direction);
+                                        udata->stream_attributes->direction,
+                                        pw_pal_node_name(udata), udata->open_gen);
         if (rc == 0) {
             pw_pal_forget_stream_locked(udata);
             return 0;
@@ -3484,13 +3636,21 @@ static int pw_pal_close_stream_locked(struct pw_userdata *udata)
         pw_log_error("could not close the stream in the background (%d), waiting", rc);
         if (w)
             pw_pal_io_reap(w);
-        rc = pal_stream_stop(udata->stream_handle);
+        t_k0 = pw_pal_now_ns();
+        rc = rc_k = pal_stream_stop(udata->stream_handle);
         if (rc) {
             pw_log_error("pal_stream_stop failed for %p error %d", udata->stream_handle, rc);
         }
+        t_k1 = pw_pal_now_ns();
         rc = pal_stream_close(udata->stream_handle);
         if (rc)
             pw_log_error("could not close sink handle %p, error %d", udata->stream_handle, rc);
+        if (pw_pal_kpi_on) {
+            pw_pal_kpi_api(pw_pal_node_name(udata), udata->open_gen, "pal_stream_stop", t_k0, t_k1, rc_k);
+            pw_pal_kpi_api(pw_pal_node_name(udata), udata->open_gen, "pal_stream_close", t_k1,
+                           pw_pal_now_ns(), rc);
+            pw_pal_kpi_stream_closed();
+        }
         pw_pal_forget_stream_locked(udata);
     }
     else
@@ -3775,6 +3935,7 @@ static void pw_pal_stream_start(struct pw_userdata *udata)
     struct pw_pal_helper_arg *sa;
     pal_stream_handle_t *open_handle;
     uint32_t open_gen;
+    uint64_t t_open0 = 0, t_open1 = 0, t_buf1 = 0;
 
     /* the stream of the same PAL type that this node closed is still going: pw_pal_start_event() calls again */
     if (pw_pal_start_deferred(udata))
@@ -3799,13 +3960,17 @@ static void pw_pal_stream_start(struct pw_userdata *udata)
         pw_log_error("Could not set up the PAL stream format %d", rc);
         goto exit;
     }
+    t_open0 = pw_pal_now_ns();
     rc = pal_stream_open(udata->stream_attributes, udata->no_of_devices, udata->pal_device,
          0, NULL, pa_pal_out_cb, (uint64_t)udata, &udata->stream_handle);
+    t_open1 = pw_pal_now_ns();
 
     if (rc) {
         udata->stream_handle = NULL;
         pthread_mutex_unlock(&udata->stream_lock);
         pw_log_error("Could not open output stream %d", rc);
+        if (pw_pal_kpi_on)
+            pw_pal_kpi_api(pw_pal_node_name(udata), udata->open_gen + 1, "pal_stream_open", t_open0, t_open1, rc);
         goto exit;
     }
     udata->active_no_of_devices = udata->no_of_devices;
@@ -3820,6 +3985,15 @@ static void pw_pal_stream_start(struct pw_userdata *udata)
     udata->pctl_running = false;
     open_gen = ++udata->open_gen;
     open_handle = udata->stream_handle;
+    if (pw_pal_kpi_on) {
+        /* the node's timeline of this stream starts here; STREAMING and the first process() are already in it */
+        udata->kpi_tl.open_b = t_open0;
+        udata->kpi_tl.open_e = t_open1;
+        udata->kpi_tl.setbuf_e = udata->kpi_tl.start_b = udata->kpi_tl.start_e = 0;
+        udata->kpi_others = pw_pal_kpi_stream_opened();
+        udata->kpi_idle_ms = pw_pal_kpi_idle_ms(t_open0);
+        udata->kpi_gseq = pw_pal_kpi_next_gseq();
+    }
     {
         const struct pal_media_config *mc = udata->isplayback ?
                 &udata->stream_attributes->out_media_config :
@@ -3838,6 +4012,8 @@ static void pw_pal_stream_start(struct pw_userdata *udata)
     if (udata->isplayback)
         udata->stop_requested = false;
     pthread_mutex_unlock(&udata->stream_lock);
+    if (pw_pal_kpi_on)
+        pw_pal_kpi_api(pw_pal_node_name(udata), open_gen, "pal_stream_open", t_open0, t_open1, 0);
 
     rc = pw_pal_set_aac_decoder_config(udata);
     if (rc < 0)
@@ -3855,7 +4031,13 @@ static void pw_pal_stream_start(struct pw_userdata *udata)
         in_buf_cfg.buf_count = udata->source_buf_count;
     }
 
+    t_buf1 = pw_pal_now_ns();
     rc = pal_stream_set_buffer_size(udata->stream_handle, &in_buf_cfg, &out_buf_cfg);
+    if (pw_pal_kpi_on) {
+        udata->kpi_tl.setbuf_e = pw_pal_now_ns();
+        pw_pal_kpi_api(pw_pal_node_name(udata), open_gen, "pal_stream_set_buffer_size", t_buf1,
+                       udata->kpi_tl.setbuf_e, rc);
+    }
     if(rc) {
         pw_log_error("pal_stream_set_buffer_size failed\n");
         goto cleanup;
@@ -3867,6 +4049,12 @@ static void pw_pal_stream_start(struct pw_userdata *udata)
         pw_pal_wait_closers(udata, NULL);
         t_start = pw_pal_now_ns();
         rc = pal_stream_start(udata->stream_handle);
+        if (pw_pal_kpi_on) {
+            udata->kpi_tl.start_b = t_start;
+            udata->kpi_tl.start_e = pw_pal_now_ns();
+            pw_pal_kpi_api(pw_pal_node_name(udata), open_gen, "pal_stream_start", t_start,
+                           udata->kpi_tl.start_e, rc);
+        }
         if (rc) {
             pw_log_error("pal_stream_start failed, error %d\n", rc);
             goto cleanup;
@@ -3986,6 +4174,11 @@ static void pw_pal_change_stream_state(void *d, enum pw_stream_state old,
         }
         break;
     case PW_STREAM_STATE_STREAMING:
+        if (pw_pal_kpi_on && !udata->is_sva && udata->stream_handle == NULL) {
+            /* the timeline of the stream that this opens: the request is now */
+            __atomic_store_n(&udata->kpi_tl.first_cb, 0, __ATOMIC_RELAXED);
+            udata->kpi_tl.streaming = pw_pal_kpi_now();
+        }
         /* a paused stream is resumed; without an open stream a new one is started */
         if (!udata->is_sva && !pw_pal_resume_stream(udata)) {
             pw_pal_stream_start(udata);
@@ -3996,7 +4189,7 @@ static void pw_pal_change_stream_state(void *d, enum pw_stream_state old,
     }
 }
 
-static void pw_pal_process_stream(void *d)
+static void pw_pal_process_stream_body(void *d)
 {
     struct pw_userdata *udata = d;
     struct pw_buffer *buf;
@@ -4127,6 +4320,51 @@ static void pw_pal_process_stream(void *d)
 
     /* write buffer contents here */
     pw_stream_queue_buffer(udata->stream, buf);
+}
+
+/*
+ * process() with the KPI measurement: the body is timed from outside so that none of its
+ * returns is missed.  The stream's own time report from before the call has the start of
+ * the graph cycle, which the call's start is compared with.
+ */
+static void pw_pal_process_stream(void *d)
+{
+    struct pw_userdata *udata = d;
+    struct pw_time tm;
+    struct pw_pal_io *w;
+    uint64_t t0, t1;
+    uint32_t dropped0;
+
+    if (SPA_LIKELY(!pw_pal_kpi_on)) {
+        pw_pal_process_stream_body(d);
+        return;
+    }
+    memset(&tm, 0, sizeof(tm));
+    pw_stream_get_time_n(udata->stream, &tm, sizeof(tm));
+    dropped0 = __atomic_load_n(&udata->start_dropped, __ATOMIC_RELAXED);
+    t0 = pw_pal_kpi_now();
+    if (__atomic_load_n(&udata->kpi_tl.first_cb, __ATOMIC_RELAXED) == 0)
+        __atomic_store_n(&udata->kpi_tl.first_cb, t0, __ATOMIC_RELAXED);
+    pw_pal_process_stream_body(d);
+    t1 = pw_pal_kpi_now();
+
+    __atomic_add_fetch(&udata->io_users, 1, __ATOMIC_SEQ_CST);
+    w = __atomic_load_n(&udata->io, __ATOMIC_SEQ_CST);
+    if (w != NULL && w->kpi != NULL) {
+        const uint32_t dropped = __atomic_load_n(&udata->start_dropped, __ATOMIC_RELAXED);
+
+        /* the stream's own copy of the timeline was taken when its I/O thread started, perhaps before the first cycle */
+        if (__atomic_load_n(&w->kpi->tl.first_cb, __ATOMIC_RELAXED) == 0)
+            __atomic_store_n(&w->kpi->tl.first_cb, __atomic_load_n(&udata->kpi_tl.first_cb, __ATOMIC_RELAXED),
+                             __ATOMIC_RELAXED);
+        pw_pal_kpi_cb(w->kpi, t0, t1, &tm);
+        if (dropped != dropped0) {
+            /* audio that came before pal_stream_start() returned: it had nowhere to go */
+            pw_pal_kpi_inc(&w->kpi->cb_notready, 1);
+            pw_pal_kpi_inc(&w->kpi->cb_notready_frames, dropped - dropped0);
+        }
+    }
+    __atomic_sub_fetch(&udata->io_users, 1, __ATOMIC_SEQ_CST);
 }
 
 static void pw_pal_change_stream_param(void *data, uint32_t id, const struct spa_pod *param) {
@@ -5394,9 +5632,11 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
     uint32_t pid = getpid();
     struct pw_userdata *udata;
     const char *str, *value, *role, *card_name;
+    uint64_t t_init0, t_init1;
     int res = 0;
 
     PW_LOG_TOPIC_INIT(log_topic);
+    pw_pal_kpi_init();
 
     udata = calloc(1, sizeof(struct pw_userdata));
     if (udata == NULL)
@@ -5419,9 +5659,15 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
      * routes), not a PAL node.  The nodes that follow bind to it by name.
      */
     if (pw_properties_get(props, "card.routes") != NULL) {
+        t_init0 = pw_pal_now_ns();
         res = agm_init();
+        t_init1 = pw_pal_now_ns();
         if (res == 0)
             res = pal_init();
+        if (pw_pal_kpi_on) {
+            pw_pal_kpi_api("card", 0, "agm_init", t_init0, t_init1, res);
+            pw_pal_kpi_api("card", 0, "pal_init", t_init1, pw_pal_now_ns(), res);
+        }
         if (res != 0) {
             pw_log_error("%s: agm/pal init failed: %d", __func__, res);
             res = res < 0 ? res : -EIO;
@@ -5451,12 +5697,18 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 
     udata->module = module;
     udata->context = context;
+    t_init0 = pw_pal_now_ns();
     res = agm_init();
+    t_init1 = pw_pal_now_ns();
+    if (pw_pal_kpi_on)
+        pw_pal_kpi_api(pw_properties_get(props, PW_KEY_NODE_NAME), 0, "agm_init", t_init0, t_init1, res);
     if (res) {
         pw_log_error("%s: agm init failed\n", __func__);
         goto error;
     }
     res = pal_init();
+    if (pw_pal_kpi_on)
+        pw_pal_kpi_api(pw_properties_get(props, PW_KEY_NODE_NAME), 0, "pal_init", t_init1, pw_pal_now_ns(), res);
     if (res) {
         pw_log_error("%s: pal init failed\n", __func__);
         goto error;
