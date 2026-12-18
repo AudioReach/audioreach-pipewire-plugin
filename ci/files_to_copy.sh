@@ -13,10 +13,11 @@
 build_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/build"
 
 # A tar pipe, so that an existing symlink such as /lib -> usr/lib in the rootfs
-# is kept when build/ has a lib directory, and the files belong to root.
+# is kept when build/ has a lib directory, and the files belong to root. It is
+# verbose, so that the log of the job lists what went into the image.
 (
     set -o pipefail
     tar -C "${build_dir}" --exclude=./usr/include --exclude=pkgconfig \
         --exclude='*.la' --exclude='*.a' -cf - . |
-        tar -C /tmp/rootfs --keep-directory-symlink --no-same-owner --no-overwrite-dir -xf -
+        tar -C /tmp/rootfs --keep-directory-symlink --no-same-owner --no-overwrite-dir -xvf -
 )
