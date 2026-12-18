@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
   pull_request:
     types: [opened, synchronize, reopened]
-    branches: [master]
+    branches: [master, single-sdk-test]
     paths-ignore:
       - '.github/**'
 

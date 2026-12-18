@@ -2,7 +2,7 @@ name: Qualcomm Preflight Checks
 
 on:
   pull_request:
-    branches: [ master ]
+    branches: [ master, single-sdk-test ]
   push:
     branches: [ master ]
   workflow_dispatch:
