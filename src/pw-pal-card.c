@@ -1287,6 +1287,7 @@ static void card_destroy(void *data)
 	free(card);
 
 	/* the pal_init() reference of the module that created the card */
+	pw_pal_wait_for_closers();
 	pal_deinit();
 }
 
