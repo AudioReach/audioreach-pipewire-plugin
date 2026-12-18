@@ -1,0 +1,10 @@
+# Repositories whose pull requests may be named in a "Depends-on:" line of a
+# PR description (see ci/DEPENDS_ON.md).
+#
+# One "owner/repo" per line; '#' starts a comment; blank lines are ignored.
+# Matching is case-insensitive. A missing or empty file means Depends-on is
+# disabled and CI runs exactly as it always did.
+#
+# This file is read from the BASE branch of the pull request, never from the
+# PR head, so a PR cannot allow-list a repository for itself.
+AudioReach/audioreach-pal
