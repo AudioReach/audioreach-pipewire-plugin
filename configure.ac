@@ -46,8 +46,11 @@ AC_CHECK_MEMBER([struct spa_audio_info_aac.audio_object_type],
 CPPFLAGS="$save_CPPFLAGS"
 AC_SUBST([AAC_OBJECT_TYPE_CFLAGS])
 
-PKG_CHECK_MODULES([PALHEADERS], [pal-headers])
-AC_SUBST([PALHEADERS_CFLAGS])
+PKG_CHECK_MODULES([PAL], [pal])
+dnl Older pal.pc files provide the library directory without the library.
+AS_CASE([" $PAL_LIBS "],
+    [*" -laudioreach-pal "*|*" -lpal "*], [],
+    [PAL_LIBS="$PAL_LIBS -lpal"])
 
 PKG_CHECK_MODULES([VUIINTFHEADER], [vui-intf-header])
 AC_SUBST([VUIINTFHEADER_CFLAGS])
