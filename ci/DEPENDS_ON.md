@@ -39,8 +39,8 @@ what it always was.
 4. The image job runs `ci/files_to_copy.sh`, which copies `build/` into the
    rootfs of the image, without development files, so what the dependency
    built reaches the image together with the output of this repository. The
-   dependency's own `files_to_copy.sh` is not run, because it is written for
-   the image job.
+   log of the job lists every file copied. The dependency's own
+   `files_to_copy.sh` is not run, because it is written for the image job.
 
 The SDK is the one the job installed for itself and is removed with the job. No
 SDK is rebuilt or published, no workflow of the dependency is started, and

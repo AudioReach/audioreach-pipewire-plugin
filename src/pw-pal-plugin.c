@@ -2622,6 +2622,10 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
         pw_log_error("%s: pal init failed\n", __func__);
         goto error;
     }
+    /* DELIBERATE BUG for a CI test, never to be merged: fail the module load. */
+    res = -EINVAL;
+    pw_log_error("%s: deliberate failure for a CI test\n", __func__);
+    goto error;
     if (pw_properties_get(props, PW_KEY_NODE_VIRTUAL) == NULL)
         pw_properties_set(props, PW_KEY_NODE_VIRTUAL, "true");
 
