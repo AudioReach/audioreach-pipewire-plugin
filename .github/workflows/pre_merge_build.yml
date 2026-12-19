@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
   pull_request:
     types: [opened, synchronize, reopened, edited]
-    branches: [master]
+    branches: [master, single-sdk-depends-on-test]
     paths-ignore:
       - '.github/**'
 
@@ -19,7 +19,7 @@ jobs:
       github.event.action != 'edited' ||
       contains(github.event.pull_request.body, 'Depends-on') ||
       contains(github.event.changes.body.from, 'Depends-on')
-    uses: Audioreach/audioreach-workflows/.github/workflows/loading.yml@master
+    uses: Audioreach/audioreach-workflows/.github/workflows/loading.yml@single-sdk-improvements-test
     with:
       event_name: ${{ github.event_name }}
       pr_ref: ${{ github.event.pull_request.head.ref }}
@@ -27,7 +27,7 @@ jobs:
 
   build:
     needs: load_parameters
-    uses: Audioreach/audioreach-workflows/.github/workflows/build.yml@master
+    uses: Audioreach/audioreach-workflows/.github/workflows/build.yml@single-sdk-improvements-test
     secrets: inherit
     with:
       build_args: ${{ needs.load_parameters.outputs.build_args }}
@@ -38,7 +38,7 @@ jobs:
 
   process_image:
     needs: [load_parameters, build]
-    uses: Audioreach/audioreach-workflows/.github/workflows/process_image.yml@master
+    uses: Audioreach/audioreach-workflows/.github/workflows/process_image.yml@single-sdk-improvements-test
     secrets: inherit
     with:
       event_name: ${{ github.event_name }}
