@@ -171,6 +171,26 @@ static bool is_voiceui_listener(struct pw_impl_node *peer)
     return false;
 }
 
+static bool sva_peer_is_linked_consumer(struct pw_userdata *udata,
+                                        struct pw_impl_node *peer_node)
+{
+    struct pw_impl_node *own_node = sva_resolve_node(udata);
+    const struct pw_properties *props;
+    const char *media_class;
+
+    if (!peer_node || peer_node == own_node)
+        return false;
+
+    props = pw_impl_node_get_properties(peer_node);
+    media_class = props ? pw_properties_get(props, PW_KEY_MEDIA_CLASS) : NULL;
+
+    pw_log_debug("[SVA] peer added: %p media.class=%s node.name=%s",
+                 (void *)peer_node, media_class ? media_class : "(null)",
+                 props ? pw_properties_get(props, PW_KEY_NODE_NAME) : "(null)");
+
+    return media_class && spa_strstartswith(media_class, "Stream/Input");
+}
+
 static int sva_disconnect_recorder_links_cb(void *data, struct pw_global *global)
 {
     struct pw_impl_node *own_node = data;
@@ -490,13 +510,17 @@ static void lab_gate_timer_cb(void *data, uint64_t expirations)
     struct pw_userdata *udata = data;
     bool disarm = false;
     bool activate = false;
+    bool warmup = false;
     bool timeout = false;
 
     (void)expirations;
 
     pthread_mutex_lock(&udata->lab_mutex);
-    if (!udata->sva_rt.lab_acquire_pending) {
+    if (!udata->sva_rt.lab_acquire_pending && !udata->sva_rt.lab_delivery_active) {
         disarm = true;
+    } else if (udata->sva_rt.lab_delivery_active) {
+        disarm = true;
+        activate = true;
     } else if (udata->sva_rt.lab_first_recorder_seen_mono_ms == 0) {
         if (sva_has_active_recorder(udata)) {
             udata->sva_rt.lab_first_recorder_seen_mono_ms = sva_now_ms();
@@ -515,8 +539,7 @@ static void lab_gate_timer_cb(void *data, uint64_t expirations)
             udata->sva_rt.lab_delivery_started_mono_ms = sva_now_ms();
             udata->sva_rt.lab_acquire_pending = false;
             snprintf(udata->sva_rt.lab_event, sizeof(udata->sva_rt.lab_event), "delivering");
-            disarm = true;
-            activate = true;
+            warmup = true;
         } else if (sva_now_ms() - udata->sva_rt.lab_delivery_started_mono_ms >=
                    (uint64_t)udata->sva_cfg.lab_duration * 5 + SVA_LAB_DRAIN_MARGIN_MS) {
             udata->sva_rt.lab_acquire_pending = false;
@@ -531,6 +554,10 @@ static void lab_gate_timer_cb(void *data, uint64_t expirations)
 
     if (disarm)
         lab_gate_timer_set(udata, false);
+    if (warmup) {
+        pw_stream_set_active(udata->stream, true);
+        sva_schedule_snapshot(udata);
+    }
     if (activate) {
         pw_stream_set_active(udata->stream, true);
         sva_set_active_recorders(udata, true);
@@ -1458,6 +1485,20 @@ void pw_pal_sva_destroy(struct pw_userdata *udata)
     }
 }
 
+bool pw_pal_sva_delivery_pending(struct pw_userdata *udata)
+{
+    bool pending;
+
+    if (!udata || !udata->lab_mutex_inited)
+        return false;
+
+    pthread_mutex_lock(&udata->lab_mutex);
+    pending = udata->sva_rt.lab_delivery_active;
+    pthread_mutex_unlock(&udata->lab_mutex);
+
+    return pending;
+}
+
 int pw_pal_sva_process(struct pw_userdata *udata, void *dest_buffer,
                         uint32_t max_size, uint32_t *out_size)
 {
@@ -1479,8 +1520,6 @@ int pw_pal_sva_process(struct pw_userdata *udata, void *dest_buffer,
             if (is_first_chunk)
                 pw_log_warn("[SVA] LAB delivery started, first_chunk=%u cache_size=%u",
                             copy_size, udata->sva_rt.lab_cache_size);
-        } else if (dest_buffer && max_size > 0) {
-            memset(dest_buffer, 0, SPA_MIN(max_size, 1024));
         }
 
         if (udata->sva_rt.lab_cache_valid && !udata->sva_rt.lab_draining &&
@@ -1491,8 +1530,6 @@ int pw_pal_sva_process(struct pw_userdata *udata, void *dest_buffer,
             pw_log_warn("[SVA] LAB delivery complete=%u", udata->sva_rt.lab_delivery_offset);
             completed = true;
         }
-    } else if (dest_buffer && max_size > 0) {
-        memset(dest_buffer, 0, SPA_MIN(max_size, 1024));
     }
     pthread_mutex_unlock(&udata->lab_mutex);
 
@@ -1556,8 +1593,16 @@ void pw_pal_sva_stream_state_changed(struct pw_userdata *udata,
 
 void pw_pal_sva_consumer_linked(struct pw_userdata *udata, struct pw_impl_node *peer_node)
 {
-    bool is_listener = is_voiceui_listener(peer_node);
+    bool is_listener;
     bool already_delivered_or_delivering;
+
+    if (!sva_peer_is_linked_consumer(udata, peer_node)) {
+        pw_log_debug("[SVA] peer added: %p is not a linked consumer, ignoring",
+                     (void *)peer_node);
+        return;
+    }
+
+    is_listener = is_voiceui_listener(peer_node);
 
     pw_log_warn("[SVA] peer added: is_listener=%s", is_listener ? "true" : "false");
 
