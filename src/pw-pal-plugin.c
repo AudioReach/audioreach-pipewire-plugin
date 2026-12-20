@@ -39,7 +39,6 @@
 #include "fnn_plus_calibration_api_fvxv.h"
 #include <agm/agm_api.h>
 #include <pthread.h>
-#include "SoundTriggerUtils.h"
 #include "pw-pal-plugin.h"
 #include "pw-pal-sva.h"
 
@@ -245,7 +244,7 @@ static void *pw_pal_reader_thread(void *arg)
 
         uint32_t got = (pal_buf.size > 0) ? pal_buf.size : buf_size;
         if (pal_buf.size == 0)
-            memset(tmp, 0, got); /* fill silence if PAL returned nothing */ 
+            memset(tmp, 0, got); /* fill silence if PAL returned nothing */
 
         pthread_mutex_lock(&udata->ring_mutex);
         /* write into ring buffer; drop oldest data if full */
@@ -355,6 +354,9 @@ int close_pal_stream(struct pw_userdata *udata)
         udata->pal_wait_logged = false;
 
         if (udata->isplayback && !udata->stream_ready) {
+            /* starter thread still running inside pal_stream_start.
+             * Signal it to skip volume and exit quickly, then
+             * pal_stream_stop below will unblock it. */
             udata->stop_requested = true;
             __sync_synchronize();
             pw_log_info("playback: stop requested while starter thread running");
@@ -369,15 +371,16 @@ int close_pal_stream(struct pw_userdata *udata)
             pw_log_info("capture reader thread stopped");
         }
         rc = pal_stream_stop(udata->stream_handle);
-        if (rc)
+        if (rc) {
             pw_log_error("pal_stream_stop failed for %p error %d", udata->stream_handle, rc);
+        }
         rc = pal_stream_close(udata->stream_handle);
         if (rc)
             pw_log_error("could not close sink handle %p, error %d", udata->stream_handle, rc);
         udata->stream_handle = NULL;
-    } else {
-        return 0;
     }
+    else
+        return 0;
 
     return rc;
 }
@@ -441,6 +444,7 @@ static void pw_pal_stream_start(struct pw_userdata *udata)
     if (!udata->isplayback) {
         /* allocate ring buffer: 8x PAL buffer size, rounded to power-of-two */
         uint32_t ring_sz = udata->source_buf_size * 8;
+        /* round up to next power of two */
         ring_sz--;
         ring_sz |= ring_sz >> 1;
         ring_sz |= ring_sz >> 2;
@@ -475,7 +479,7 @@ static void pw_pal_change_stream_state(void *d, enum pw_stream_state old,
         enum pw_stream_state state, const char *error)
 {
     struct pw_userdata *udata = d;
-
+    
     if (udata->is_sva) {
         pw_pal_sva_stream_state_changed(udata, old, state);
         return;
@@ -500,21 +504,28 @@ static void pw_pal_change_stream_state(void *d, enum pw_stream_state old,
 static void pw_pal_process_stream(void *d)
 {
     struct pw_userdata *udata = d;
-    struct pw_buffer *buf = pw_stream_dequeue_buffer(udata->stream);
+    struct pw_buffer *buf;
     struct spa_data *bd;
-    struct pal_buffer pal_buf = { 0 };
-    uint32_t size = 0;
-    int rc;
+    void *data;
+    uint32_t offs, size;
+    struct pal_buffer pal_buf;
+    int rc = 0;
 
-    if (!buf) { pw_log_error("out of buffers: %m"); return; }
-    if (!buf->buffer || buf->buffer->n_datas == 0) goto queue;
+    if (udata->is_sva && !pw_pal_sva_delivery_pending(udata))
+        return;
+
+    if ((buf = pw_stream_dequeue_buffer(udata->stream)) == NULL) {
+        pw_log_error("out of buffers: %m");
+        return;
+    }
+
     bd = &buf->buffer->datas[0];
-    if (!bd->chunk || !bd->data) goto queue;
-
+    memset(&pal_buf, 0, sizeof(struct pal_buffer));
     if (udata->isplayback) {
-        uint32_t offs = SPA_MIN(bd->chunk->offset, bd->maxsize);
+        offs = SPA_MIN(bd->chunk->offset, bd->maxsize);
         size = SPA_MIN(bd->chunk->size, bd->maxsize - offs);
-        void *data = SPA_PTROFF(bd->data, offs, void);
+        data = SPA_PTROFF(bd->data, offs, void);
+
 
         /* wait until pal_stream_start has returned in the starter thread */
         if (!udata->stream_ready) {
@@ -537,7 +548,7 @@ static void pw_pal_process_stream(void *d)
                     udata->pal_wait_logged = true;
                 }
             }
-
+            
             rc = pal_stream_write(udata->stream_handle, &pal_buf);
             if (udata->is_offload)
                 pw_log_debug("compressed write rc=%d requested=%u ready=%d",
@@ -569,8 +580,10 @@ static void pw_pal_process_stream(void *d)
     } else {
         uint32_t quantum_size = buf->requested ? buf->requested * udata->frame_size : bd->maxsize;
         uint32_t avail, to_copy;
-        void *data = bd->data;
 
+        data = bd->data;
+
+        /* Copy from ring buffer filled by the reader thread (non-blocking) */
         pthread_mutex_lock(&udata->ring_mutex);
         avail = (udata->ring_write - udata->ring_read) & (udata->ring_size - 1);
         to_copy = SPA_MIN(avail, quantum_size);
@@ -595,10 +608,9 @@ static void pw_pal_process_stream(void *d)
         bd->chunk->offset = 0;
         buf->size = quantum_size / udata->frame_size;
     }
-queue:
-    rc = pw_stream_queue_buffer(udata->stream, buf);
-    if (rc < 0)
-        pw_log_error("pw_stream_queue_buffer failed: %s", spa_strerror(rc));
+
+    /* write buffer contents here */
+    pw_stream_queue_buffer(udata->stream, buf);
 }
 
 static int pw_pal_sva_pod_value_to_string(const struct spa_pod *value, char *buf, size_t buf_size)
@@ -850,17 +862,13 @@ static int pw_pal_create_stream(struct pw_userdata *udata)
               PW_STREAM_FLAG_AUTOCONNECT |
               PW_STREAM_FLAG_NO_CONVERT |
               PW_STREAM_FLAG_MAP_BUFFERS |
-              (udata->is_sva ? 0 : PW_STREAM_FLAG_RT_PROCESS),
+              PW_STREAM_FLAG_RT_PROCESS,
               params, n_params);
-    if (res < 0) {
-        pw_log_error("pw_stream_connect failed: %s", spa_strerror(res));
-        return res;
-    }
-    if (udata->is_offload) {
-        pw_stream_set_active(udata->stream, true);
-    }
 
-    return 0;
+    if (udata->is_offload)
+        pw_stream_set_active(udata->stream, true);
+
+   return 0;
 }
 
 static void pw_pal_core_error(void *data, uint32_t id, int seq, int res, const char *message)
@@ -908,6 +916,7 @@ static void pw_pal_userdata_destroy(struct pw_userdata *udata)
         free(udata->sva_rt.lab_cache_data);
         udata->sva_rt.lab_cache_data = NULL;
     }
+    
     if (udata->stream)
         pw_stream_destroy(udata->stream);
     if (udata->pal_device) {
@@ -1071,10 +1080,9 @@ static size_t pw_stream_get_buffer_size(struct pw_userdata *udata, struct pal_me
 
         return (length/udata->frame_size) * udata->frame_size;
 }
-static int pw_pal_fill_stream_info(struct pw_userdata *udata)
+static void pw_pal_fill_stream_info(struct pw_userdata *udata)
 {
     udata->stream_attributes = calloc(1, sizeof(struct pal_stream_attributes));
-    if (!udata->stream_attributes) { pw_log_error("failed to allocate PAL stream attributes"); return -ENOMEM; }
     udata->stream_attributes->type  = udata->stream_type;
     udata->stream_attributes->flags = 0;
     if (!udata->is_sva) {
@@ -1147,12 +1155,6 @@ static int pw_pal_fill_stream_info(struct pw_userdata *udata)
 
     if (udata->pal_device) free(udata->pal_device);
     udata->pal_device = calloc(udata->no_of_devices, sizeof(struct pal_device));
-    if (!udata->pal_device) {
-    pw_log_error("failed to allocate PAL devices");
-    free(udata->stream_attributes);
-    udata->stream_attributes = NULL;
-    return -ENOMEM;
-}
 
     for (int i = 0; i < udata->no_of_devices; i++) {
         udata->pal_device[i].id = udata->pal_device_id[i];
@@ -1171,7 +1173,7 @@ static int pw_pal_fill_stream_info(struct pw_userdata *udata)
             udata->pal_device[i].config.ch_info.ch_map[0] = PAL_CHMAP_CHANNEL_FL;
             udata->pal_device[i].config.aud_fmt_id = PAL_AUDIO_FMT_PCM_S16_LE;
         }
-    } return 0;
+    }
 }
 
 static inline bool pw_stream_is_running(struct pw_userdata *udata)
@@ -1439,7 +1441,6 @@ static int handle_device_connection(struct pw_userdata *udata, bool state)
         }
         return 0;
     }
-    return 0;
 }
 
 
@@ -1471,6 +1472,8 @@ static void on_jack_event(void *userdata, int fd, uint32_t mask)
     struct pw_userdata *udata = userdata;
     char name[256] = {0,};
     struct input_event ev;
+    bool connected;
+    int rc;
 
     ioctl(fd, EVIOCGNAME(sizeof(name)), name);
     if (!strstr(name, udata->jack_name))
@@ -1621,8 +1624,7 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
     udata = calloc(1, sizeof(struct pw_userdata));
     if (udata == NULL)
         return -errno;
-    udata->jack_fd = -1;
-    udata->udata_refcount = 1; 
+    udata->udata_refcount = 1;
     if (args == NULL)
         args = "";
 
@@ -1822,8 +1824,7 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
         udata->info.channels = SVA_CHANNELS;
         udata->info.position[0] = SPA_AUDIO_CHANNEL_MONO;
         udata->frame_size = SVA_FRAME_SIZE_BYTES;
-        if ((res = pw_pal_fill_stream_info(udata)) < 0)
-            goto error;
+        pw_pal_fill_stream_info(udata);
         if ((res = pw_pal_create_stream(udata)) < 0)
             goto error;
         pw_impl_module_add_listener(module, &udata->module_listener, &pw_pal_events_module, udata);
@@ -1832,8 +1833,7 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
         return 0;
     }
 
-    if ((res = pw_pal_fill_stream_info(udata)) < 0)
-        goto error;
+    pw_pal_fill_stream_info(udata);
     if ((res = pw_pal_create_stream(udata)) < 0)
         goto error;
     pw_impl_module_add_listener(module, &udata->module_listener, &pw_pal_events_module, udata);

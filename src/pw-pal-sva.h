@@ -6,6 +6,7 @@
 #define PW_PAL_SVA_H
 
 #include <stdint.h>
+#include <stdbool.h>
 #include <pipewire/stream.h>
 
 struct pw_userdata;
@@ -15,6 +16,7 @@ int  pw_pal_sva_init(struct pw_userdata *udata);
 void pw_pal_sva_destroy(struct pw_userdata *udata);
 int  pw_pal_sva_process(struct pw_userdata *udata, void *dest_buffer,
                          uint32_t max_size, uint32_t *out_size);
+bool pw_pal_sva_delivery_pending(struct pw_userdata *udata);
 void pw_pal_sva_stream_drained(struct pw_userdata *udata);
 void pw_pal_sva_stream_state_changed(struct pw_userdata *udata,
                                       enum pw_stream_state old, enum pw_stream_state state);
