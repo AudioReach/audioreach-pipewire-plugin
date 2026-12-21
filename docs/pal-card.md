@@ -69,12 +69,43 @@ Files installed by `make install`:
 |---|---|
 | `configs/pw-pal-card.conf`, `configs/pw-pal-targets.conf`, `configs/pw-pal-rates.conf` | `/usr/share/pipewire/pipewire.conf.d/` |
 | `configs/pal-compress-offload-sink.conf` | `/usr/share/pipewire/pipewire-pulse.conf.d/` |
-| `configs/60-disable-alsa.conf`, `configs/wireplumber/50-pal-keep-route.conf`, `configs/wireplumber/51-pal-no-dsp.conf` | `/usr/share/wireplumber/wireplumber.conf.d/` |
-| `configs/wireplumber/pal-keep-route.lua` | `/usr/share/wireplumber/scripts/device/` |
+| `configs/wireplumber/50-pal-keep-route.conf`, `configs/wireplumber/51-pal-no-dsp.conf`, `configs/wireplumber/52-pal-prefer-card.conf` | `/usr/share/wireplumber/wireplumber.conf.d/` |
+| `configs/wireplumber/pal-keep-route.lua`, `configs/wireplumber/pal-prefer-card.lua` | `/usr/share/wireplumber/scripts/device/` |
 
 `pw-pal-rates.conf` and `51-pal-no-dsp.conf` change how formats are negotiated
 for the whole system, see [pal-audio-format.md](pal-audio-format.md); delete
 them from the installed directories to go back to the PipeWire defaults.
+
+### PAL or ALSA
+
+The PAL card and the ALSA card of the SoC are alternatives, and neither is
+required. Every `libpipewire-module-pal` entry in `pw-pal-card.conf` has the
+flags `ifexists nofail`, and the two commands of
+`pal-compress-offload-sink.conf` have `nofail`: an image without the module, or
+a board where PAL does not initialise, starts PipeWire without the PAL nodes.
+
+`configs/wireplumber/pal-prefer-card.lua` (loaded by `52-pal-prefer-card.conf`)
+decides what WirePlumber does with the ALSA card when it starts:
+
+| PAL card | ALSA card of the SoC (`alsa_card.platform-*`) | `node.features.audio.no-dsp` |
+|---|---|---|
+| exists | profile `off`: no ALSA sink or source, the card is still listed by `pw-cli` | as configured (`51-pal-no-dsp.conf` turns it on) |
+| missing | untouched: the sink and source PipeWire finds | turned off at run time |
+
+Other ALSA cards (USB, PCI, Bluetooth) are never touched. PAL and the ALSA card
+open the same backend PCM devices, so with the PAL card present the ALSA card
+is not wanted; the card is switched off, not disabled, so its profile can still
+be set by hand. No-dsp is turned off without the PAL card because it runs the
+adapter of every node in passthrough, and the ALSA sink of an AudioReach board
+is then never activated: WirePlumber waits for a port whose format cannot be
+read, and sets no default sink or source (this is not caused by the plugin; it
+was seen on every restart without the PAL card).
+
+The PAL card is looked up once, when WirePlumber has read the registry; an ALSA
+card created before that is switched off afterwards. The PAL module is loaded
+when PipeWire starts, so a card created later (a module loaded by hand) is not
+noticed until WirePlumber restarts. The setting is changed at run time and
+nothing is saved. Remove `52-pal-prefer-card.conf` to have both cards.
 
 ## Who does what
 
@@ -795,6 +826,8 @@ Lines to look for (the system-wide service names differ on Yocto):
 | `<node>: flushed` / `flushed (queue only)` / `drained` | a `Flush` or `Drain` node command was carried out; `(queue only)` is a low latency stream, where PAL has no flush |
 | `getSelectorValues: Instance: 2` (PAL's own log) | a stream was opened while another of its type and direction was still open; the plugin defers such an open until the close is done (see "Start, stop and device switch while audio runs"), so this line marks a case that was not covered |
 | `keeping route 'R' on device ID D` (WirePlumber) | keep-route hook acted |
+| `PAL card present, switching off alsa_card.platform-...` (WirePlumber) | the ALSA card of the SoC was switched off |
+| `no PAL card: node.features.audio.no-dsp = false` (WirePlumber) | no PAL card; the ALSA card is used with the stock adapter |
 | `sound card 'S': using the pal.targets entry 'K' with N supported PAL device(s)` | target entry chosen |
 | `route 'R' skipped: PAL device D is not supported on sound card 'S' (pal.targets entry 'K')` | route not published |
 | `pal.targets has no entry for sound card 'S' (tried ...): every route of the card is accepted` | nothing matched, no filtering |
@@ -864,6 +897,9 @@ PAL device ids: 3 speaker, 4 wired headset, 9 aux digital (DP), 10 HDMI.
 | 56 | First write, dsp mode | dsp mode, running playback; the first write is `pw-cli set-param <node> Props '{ channelVolumes: [ 0.5, 0.5 ] }'`, then 0.4, then `wpctl set-volume <node> 0.7` | after each write both `Props` objects (the convert node's and the plugin's) hold the new value; `wpctl get-volume` reads 0.70 at the end |
 | 57 | Churn and stop | eight rounds of two playbacks (`pal_sink_ll`, `pal_sink_db`) started, written with `wpctl set-volume` and `set-mute`, killed; then PipeWire stopped | the same PipeWire process afterwards, every `pal_stream_open` has its `pal_stream_close`, PipeWire exits and PAL deinit reaches refs=0, no core file |
 | 58 | Capture nodes | `51-pal-no-dsp.conf` and again dsp mode; for `pal_source_db` and `pal_source_raw`: `wpctl get-volume`; idle `wpctl set-volume <node> 0.5`, record, then while recording `1.0`, `0.5`, `set-mute 1`, `set-mute 0`; stop, mute while idle, record; unmute, `1.0`, record | the nodes read 1.00 (0.00 before) in both modes; no PAL call while idle; right after `pal_stream_start` 0.125 (the saved one); then 1.000, 0.125, 0.000 and 0.125 while running; 0.000 right after the start when muted while idle; nothing at the start for 1.0 and unmuted. `pal_source_db` has n=2 (stereo), `pal_source_raw` n=1 in dsp mode |
+| 59 | PAL present | board with the PAL card and an ALSA sound card, `pal-prefer-card.lua` installed; `systemctl restart wireplumber`, eight times; each time `wpctl status`, `pw-cli ls Node` | the ALSA card is listed as a device but has no sink or source (profile `off`); `pal_sink_ll` and `pal_source_db` are the defaults after every restart; the log shows `PAL card present, switching off` |
+| 60 | PAL missing | move `pw-pal-card.conf` and `pal-compress-offload-sink.conf` out of `/usr/share/pipewire/...`, restart PipeWire, then WirePlumber eight times; play to the default sink with `pw-cat -p` | PipeWire starts; the ALSA sink exists and is the default sink after every restart; the log shows `no PAL card: node.features.audio.no-dsp = false`. Without `52-pal-prefer-card.conf` the sink exists but there is no default |
+| 61 | PAL fails to load | add a file to `pipewire.conf.d/` with a module entry that cannot load (`libpipewire-module-pal` with `card.name = "pal_card"` again, a module that does not exist) and the flags `ifexists nofail`; restart PipeWire | PipeWire starts and the PAL card and nodes of `pw-pal-card.conf` are there |
 
 On the Yocto target (WirePlumber 0.5.19, PAL 2.2.1) the sink part of the volume
 change was run with the r4 package (a volume set while running, saved while idle

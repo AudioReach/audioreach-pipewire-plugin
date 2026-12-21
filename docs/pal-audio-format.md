@@ -56,7 +56,9 @@ that fixes only some of them follows the client for the rest. For example
 * `no-dsp` is a global WirePlumber setting. It applies to every audio device on
   the system, and WirePlumber's own documentation says it breaks JACK
   applications and some patchbay tools. Enable it only on a system where that is
-  acceptable.
+  acceptable. Without a PAL card `pal-prefer-card.lua` turns it off again at
+  run time, because the ALSA sink of an AudioReach board is never activated in
+  passthrough (see docs/pal-card.md, "PAL or ALSA").
 * In passthrough mode the PAL nodes have no convert node to hold a volume, so
   the plugin publishes the volume, mute and channel volumes of every sink and
   source node itself and `wpctl set-volume` works as in the default mode. The

@@ -25,7 +25,8 @@ install-data-hook:
 	$(INSTALL_DATA) $(srcdir)/configs/pw-pal-targets.conf $(DESTDIR)/usr/share/pipewire/pipewire.conf.d/
 	$(INSTALL_DATA) $(srcdir)/configs/pw-pal-rates.conf $(DESTDIR)/usr/share/pipewire/pipewire.conf.d/
 	$(INSTALL_DATA) $(srcdir)/configs/pal-compress-offload-sink.conf $(DESTDIR)/usr/share/pipewire/pipewire-pulse.conf.d/
-	$(INSTALL_DATA) $(srcdir)/configs/60-disable-alsa.conf $(DESTDIR)/usr/share/wireplumber/wireplumber.conf.d/
 	$(INSTALL_DATA) $(srcdir)/configs/wireplumber/50-pal-keep-route.conf $(DESTDIR)/usr/share/wireplumber/wireplumber.conf.d/
 	$(INSTALL_DATA) $(srcdir)/configs/wireplumber/51-pal-no-dsp.conf $(DESTDIR)/usr/share/wireplumber/wireplumber.conf.d/
+	$(INSTALL_DATA) $(srcdir)/configs/wireplumber/52-pal-prefer-card.conf $(DESTDIR)/usr/share/wireplumber/wireplumber.conf.d/
 	$(INSTALL_DATA) $(srcdir)/configs/wireplumber/pal-keep-route.lua $(DESTDIR)/usr/share/wireplumber/scripts/device/
+	$(INSTALL_DATA) $(srcdir)/configs/wireplumber/pal-prefer-card.lua $(DESTDIR)/usr/share/wireplumber/scripts/device/
