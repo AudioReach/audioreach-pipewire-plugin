@@ -5,7 +5,8 @@ EXTRA_DIST = $(pkgconfig_DATA)
 AM_CFLAGS = -Wno-unused-parameter -Wno-unused-result
 
 lib_LTLIBRARIES      = libpipewire-module-pal.la
-libpipewire_module_pal_la_SOURCES   = src/pw-pal-plugin.c
+libpipewire_module_pal_la_SOURCES   = src/pw-pal-plugin.c src/pw-pal-card.c src/pw-pal-card.h \
+				      src/pw-pal-target.c src/pw-pal-target.h
 libpipewire_module_pal_la_CFLAGS = $(AM_CFLAGS) $(PALHEADERS_CFLAGS) $(VUIINTFHEADER_CFLAGS) $(SPF_CFLAGS) @PIPEWIRE_CFLAGS@ @AAC_OBJECT_TYPE_CFLAGS@
 libpipewire_module_pal_la_LDFLAGS   = -shared -avoid-version
 libpipewire_module_pal_la_LIBADD   = -ltinyalsa -ldl -lexpat -lpal -lagm
@@ -19,9 +20,13 @@ install-data-hook:
 	mkdir -p $(DESTDIR)/usr/share/pipewire/pipewire.conf.d/
 	mkdir -p $(DESTDIR)/usr/share/pipewire/pipewire-pulse.conf.d/
 	mkdir -p $(DESTDIR)/usr/share/wireplumber/wireplumber.conf.d/
-	mkdir -p $(DESTDIR)/usr/share/wireplumber/scripts/
-	$(INSTALL_DATA) $(srcdir)/configs/pw-pal-plugin.conf $(DESTDIR)/usr/share/pipewire/pipewire.conf.d/
+	mkdir -p $(DESTDIR)/usr/share/wireplumber/scripts/device/
+	$(INSTALL_DATA) $(srcdir)/configs/pw-pal-card.conf $(DESTDIR)/usr/share/pipewire/pipewire.conf.d/
+	$(INSTALL_DATA) $(srcdir)/configs/pw-pal-targets.conf $(DESTDIR)/usr/share/pipewire/pipewire.conf.d/
+	$(INSTALL_DATA) $(srcdir)/configs/pw-pal-rates.conf $(DESTDIR)/usr/share/pipewire/pipewire.conf.d/
 	$(INSTALL_DATA) $(srcdir)/configs/pal-compress-offload-sink.conf $(DESTDIR)/usr/share/pipewire/pipewire-pulse.conf.d/
-	$(INSTALL_DATA) $(srcdir)/configs/60-disable-alsa.conf $(DESTDIR)/usr/share/wireplumber/wireplumber.conf.d/
-	$(INSTALL_DATA) $(srcdir)/configs/90-device-detection.conf  $(DESTDIR)/usr/share/wireplumber/wireplumber.conf.d/
-	$(INSTALL_DATA) $(srcdir)/configs/90-device-detection.lua  $(DESTDIR)/usr/share/wireplumber/scripts/
+	$(INSTALL_DATA) $(srcdir)/configs/wireplumber/50-pal-keep-route.conf $(DESTDIR)/usr/share/wireplumber/wireplumber.conf.d/
+	$(INSTALL_DATA) $(srcdir)/configs/wireplumber/51-pal-no-dsp.conf $(DESTDIR)/usr/share/wireplumber/wireplumber.conf.d/
+	$(INSTALL_DATA) $(srcdir)/configs/wireplumber/52-pal-prefer-card.conf $(DESTDIR)/usr/share/wireplumber/wireplumber.conf.d/
+	$(INSTALL_DATA) $(srcdir)/configs/wireplumber/pal-keep-route.lua $(DESTDIR)/usr/share/wireplumber/scripts/device/
+	$(INSTALL_DATA) $(srcdir)/configs/wireplumber/pal-prefer-card.lua $(DESTDIR)/usr/share/wireplumber/scripts/device/
