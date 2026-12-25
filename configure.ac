@@ -19,6 +19,16 @@ AC_PROG_LN_S
 AC_PROG_MAKE_SET
 PKG_PROG_PKG_CONFIG
 
+AC_ARG_WITH([systemdsystemgeneratordir],
+    [AS_HELP_STRING([--with-systemdsystemgeneratordir=DIR],
+        [install the optional audio profile generator for system services])],
+    [systemdsystemgeneratordir=$withval], [systemdsystemgeneratordir=no])
+AS_CASE([$systemdsystemgeneratordir],
+    [no|/*], [],
+    [AC_MSG_ERROR([--with-systemdsystemgeneratordir requires an absolute path])])
+AC_SUBST([systemdsystemgeneratordir])
+AM_CONDITIONAL([SYSTEMD_GENERATOR], [test "x$systemdsystemgeneratordir" != xno])
+
 PKG_CHECK_MODULES([AGM], [agm])
 AC_SUBST([AGM_CFLAGS])
 AC_SUBST([AGM_LIBS])
@@ -36,8 +46,11 @@ AC_CHECK_MEMBER([struct spa_audio_info_aac.audio_object_type],
 CPPFLAGS="$save_CPPFLAGS"
 AC_SUBST([AAC_OBJECT_TYPE_CFLAGS])
 
-PKG_CHECK_MODULES([PALHEADERS], [pal-headers])
-AC_SUBST([PALHEADERS_CFLAGS])
+PKG_CHECK_MODULES([PAL], [pal])
+dnl Older pal.pc files provide the library directory without the library.
+AS_CASE([" $PAL_LIBS "],
+    [*" -laudioreach-pal "*|*" -lpal "*], [],
+    [PAL_LIBS="$PAL_LIBS -lpal"])
 
 PKG_CHECK_MODULES([VUIINTFHEADER], [vui-intf-header])
 AC_SUBST([VUIINTFHEADER_CFLAGS])

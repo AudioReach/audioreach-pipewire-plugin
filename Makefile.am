@@ -6,9 +6,9 @@ AM_CFLAGS = -Wno-unused-parameter -Wno-unused-result
 
 lib_LTLIBRARIES      = libpipewire-module-pal.la
 libpipewire_module_pal_la_SOURCES   = src/pw-pal-plugin.c
-libpipewire_module_pal_la_CFLAGS = $(AM_CFLAGS) $(PALHEADERS_CFLAGS) $(VUIINTFHEADER_CFLAGS) $(SPF_CFLAGS) @PIPEWIRE_CFLAGS@ @AAC_OBJECT_TYPE_CFLAGS@
+libpipewire_module_pal_la_CFLAGS = $(AM_CFLAGS) $(PAL_CFLAGS) $(VUIINTFHEADER_CFLAGS) $(SPF_CFLAGS) @PIPEWIRE_CFLAGS@ @AAC_OBJECT_TYPE_CFLAGS@
 libpipewire_module_pal_la_LDFLAGS   = -shared -avoid-version
-libpipewire_module_pal_la_LIBADD   = -ltinyalsa -ldl -lexpat -lpal -lagm
+libpipewire_module_pal_la_LIBADD   = -ltinyalsa -ldl -lexpat $(PAL_LIBS) -lagm
 
 install-exec-hook:
 	mkdir -p $(DESTDIR)/usr/lib/pipewire-0.3
@@ -25,3 +25,19 @@ install-data-hook:
 	$(INSTALL_DATA) $(srcdir)/configs/60-disable-alsa.conf $(DESTDIR)/usr/share/wireplumber/wireplumber.conf.d/
 	$(INSTALL_DATA) $(srcdir)/configs/90-device-detection.conf  $(DESTDIR)/usr/share/wireplumber/wireplumber.conf.d/
 	$(INSTALL_DATA) $(srcdir)/configs/90-device-detection.lua  $(DESTDIR)/usr/share/wireplumber/scripts/
+
+rubikpi3dir = $(datadir)/audioreach-pipewire-plugin/rubikpi3
+dist_rubikpi3_DATA = configs/rubikpi3/pw-pal-plugin.conf
+
+if SYSTEMD_GENERATOR
+systemdsystemgenerator_SCRIPTS = rubikpi3-audio-generator
+dist_rubikpi3_DATA += configs/rubikpi3/disabled.conf
+CLEANFILES = $(systemdsystemgenerator_SCRIPTS)
+
+rubikpi3-audio-generator: $(srcdir)/configs/rubikpi3/rubikpi3-audio-generator.in Makefile
+	$(AM_V_GEN)sed 's|@rubikpi3dir@|$(rubikpi3dir)|g' $< > $@.tmp
+	chmod +x $@.tmp
+	mv $@.tmp $@
+endif
+
+EXTRA_DIST += configs/rubikpi3/rubikpi3-audio-generator.in
